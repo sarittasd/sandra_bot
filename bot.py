@@ -2045,6 +2045,7 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = ApplicationBuilder().token(TOKEN).post_init(post_init_app).build()
 
+    app.add_handler(CommandHandler("rules", cmd_reglas))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, bienvenida))
     app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, despedida))
     app.add_handler(CommandHandler("start", start))
