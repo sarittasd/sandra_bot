@@ -178,7 +178,9 @@ async def tiene_foto_perfil(bot, uid: int) -> bool:
         return fotos.total_count > 0
     except Exception:
         return True
-        # --- PERMISOS E IDENTIDAD CAMALEÓNICA ---
+
+
+# --- PERMISOS E IDENTIDAD CAMALEÓNICA ---
 async def verificar_propietario(context: ContextTypes.DEFAULT_TYPE, datos: dict, user, chat=None) -> bool:
     if not user or user.is_bot:
         return False
@@ -301,7 +303,6 @@ async def procesar_cambio_identidad(update: Update, context: ContextTypes.DEFAUL
     if not es_mencion and not es_reply:
         return False
 
-    # 1) Comprobar si pide volver a ser VEX
     if re.search(r"(?i)\b(vuelve a ser vex|vuelve a ser t[uú]|deja de imitar|s[eé] t[uú] mismo|qu[ií]tate el disfraz)\b", texto):
         if not await es_autorizado(context, datos, user, update.effective_chat):
             return False
@@ -316,7 +317,6 @@ async def procesar_cambio_identidad(update: Update, context: ContextTypes.DEFAUL
         await update.effective_message.reply_text(f"🤖 {resp}")
         return True
 
-    # 2) Comprobar si pide adoptar un nombre o identidad
     patron_orden = (
         r"(?i)\b(?:hoy|esta semana|ahora|de momento|a partir de ahora|por hoy)?\s*"
         r"(?:te llamas|eres|vas a ser|ser[aá]s|hazte pasar por|imita a|ponte en el papel de|tu nombre (?:hoy |ahora )?es)\b"
@@ -389,7 +389,6 @@ async def procesar_cambio_identidad(update: Update, context: ContextTypes.DEFAUL
         await update.effective_message.reply_text(f"🎭 {saludo}")
         return True
 
-    # No es miembro del grupo: personaje externo / inventado
     nombre_final = nombre_raw.capitalize() if nombre_raw else "VEX"
     datos["alter_ego"] = {
         "nombre": nombre_final,
@@ -500,7 +499,9 @@ async def consultar_ia(
         "¿De verdad me invocáis para esto? Venga, curráoslo un poco más.",
         "Ángel me paga poco para aguantar estas conversaciones, pero venga, os escucho.",
     ])
-    # --- GENERADOR DE MEMES CON FOTO DE PERFIL ---
+
+
+# --- GENERADOR DE MEMES CON FOTO DE PERFIL ---
 def cargar_fuente(tam: int):
     rutas = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -711,7 +712,9 @@ async def lanzar_juego_quien_dijo(bot, datos: dict, chat_id: int) -> bool:
         reply_markup=InlineKeyboardMarkup(botones),
     )
     return True
-    # --- PANEL /CONFIG CON BOTONES PARA ÁNGEL ---
+
+
+# --- PANEL /CONFIG CON BOTONES PARA ÁNGEL ---
 def texto_panel_config(datos: dict) -> str:
     pers = PERSONALIDADES[datos.get("personalidad", "adaptativo")]["etiqueta"]
     frec = FRECUENCIAS[datos.get("frecuencia", "normal")]["etiqueta"]
@@ -939,7 +942,9 @@ async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         max_tokens=300,
     )
     await update.effective_message.reply_html(f"📰 <b>RESUMEN DEL SALSEO EN EL REFUGIO</b>\n\n{html.escape(resumen)}")
-    async def cmd_roast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+
+async def cmd_roast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mensaje = update.effective_message
     datos = cargar_datos()
     objetivo_nombre = None
@@ -1323,7 +1328,9 @@ async def procesar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         respuesta = await consultar_ia(datos, instruccion, incluir_historial=True, imagen_bytes=img_bytes)
         await mensaje.reply_text(respuesta)
-        # --- BOTONES INTERACTIVOS ---
+
+
+# --- BOTONES INTERACTIVOS ---
 async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user = query.from_user
