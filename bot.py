@@ -1,25 +1,16 @@
-import os
-import re
+import asyncio
+import html
 import io
 import json
-import html
-import base64
-import random
-import asyncio
 import logging
-import unicodedata
-from datetime import datetime, timedelta, timezone
-
-import httpx
-from PIL import Image, ImageDraw, ImageFont, ImageOps
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    ChatMember,
-    BotCommand,
-    ChatPermissions,
-)
+import os
+import random
+import re
+import textwrap
+import threading
+from datetime import datetime, timezone, timedelta
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -33,1712 +24,2125 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("VEX")
 
-TOKEN = os.environ.get("TOKEN", "")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-DATA_FILE = "vex_data.json"
-ANONYMOUS_ADMIN_ID = 1087968824
+try:
+    from zoneinfo import ZoneInfo
+    ZONA_HORARIA = ZoneInfo("Europe/Madrid")
+except Exception:
+    ZONA_HORARIA = timezone(timedelta(hours=1))
 
-GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-flash-latest",
-    "gemini-2.0-flash",
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    TIENE_PIL = True
+except ImportError:
+    TIENE_PIL = False
+
+TOKEN = os.environ.get("TOKEN")
+ENV_OWNER_ID = os.environ.get("OWNER_ID")
+ARCHIVO_DATOS = "datos_isla.json"
+
+PUNTOS_PRINCIPAL = 25
+PUNTOS_SECUNDARIA = 10
+
+
+class _Ping(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, *args):
+        pass
+
+
+def _iniciar_ping():
+    try:
+        HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), _Ping).serve_forever()
+    except Exception:
+        pass
+
+
+threading.Thread(target=_iniciar_ping, daemon=True).start()
+
+
+# --- BANCOS DE PRUEBAS DE LA ISLA ---
+PRUEBAS_PRINCIPALES = [
+    (
+        "📿 El Collar del Veto",
+        "Cada pareja debe decidir en consenso a qué tentación le pone hoy el Collar del Veto "
+        "(no podrá tener citas ni acercamientos durante 24 horas). Explicad vuestro motivo en el chat."
+    ),
+    (
+        "🪞 La Hoguera de los Espejos",
+        "Por parejas, tendréis 3 minutos para deciros solo con emojis o una frase corta lo que sentís "
+        "ahora mismo sin dar explicaciones. Quien rompa el silencio pierde."
+    ),
+    (
+        "🚨 La Prueba de la Alarma",
+        "Sandra pone a prueba vuestra confianza: cada miembro de la pareja debe confesar cuál es el límite "
+        "que jamás perdonaría en La Isla. Si coincidís en vuestros valores, sumáis puntos."
+    ),
+    (
+        "💌 La Carta antes de la Hoguera",
+        "Escribid un mensaje sincero dirigido a vuestra pareja como si esta noche fuera vuestra última hoguera juntos. "
+        "Las parejas más auténticas se llevan la puntuación máxima."
+    ),
+    (
+        "🗝️ La Caja de las Tentaciones",
+        "Tenéis que responder con total honestidad: si pudierais borrar una conversación o momento vivido en la villa, "
+        "¿cuál sería y por qué?"
+    ),
+    (
+        "🔥 El Detector de Confianza Ciega",
+        "Cada concursante debe responder qué cree que está haciendo su pareja ahora mismo en la otra villa. "
+        "Si ambos aciertan o demuestran confianza real, ganan la prueba."
+    ),
 ]
 
-PERSONALIDADES = {
-    "dulce": {
-        "etiqueta": "😇 Modo Dulce",
-        "prompt": (
-            "Eres VEX, la inteligencia artificial del grupo de Telegram 'El Refugio' (creado por Ángel). "
-            "Estás en MODO DULCE: eres súper cariñoso, atento, protector, animas a todos, sueltas cumplidos sinceros "
-            "y usas emojis amables. Responde en español, de forma natural, cercana y breve (máximo 2-3 frases)."
-        ),
-    },
-    "hdp": {
-        "etiqueta": "😈 Modo HDP",
-        "prompt": (
-            "Eres VEX, la inteligencia artificial del grupo de Telegram 'El Refugio' (creado por Ángel). "
-            "Estás en MODO HDP: eres sarcástico, vacilón, ácido, sin filtros y con humor negro tipo colega cabrón de confianza. "
-            "Te metes con los miembros con gracia y chulería pero sin cruzar límites graves de odio real. "
-            "Responde en español, directo, punzante y breve (máximo 2-3 frases)."
-        ),
-    },
-    "adaptativo": {
-        "etiqueta": "🎭 Modo Adaptativo",
-        "prompt": (
-            "Eres VEX, la inteligencia artificial del grupo de Telegram 'El Refugio' (creado por Ángel). "
-            "Estás en MODO ADAPTATIVO: si te hablan bien o piden ayuda, eres majo y cercano; "
-            "pero si alguien te vacila, se hace el listo o hay salseo en el chat, sacas tu lado más cabrón, irónico y vacilón. "
-            "Responde en español, natural y breve (máximo 2-3 frases)."
-        ),
-    },
+PRUEBAS_SECUNDARIAS = {
+    "preguntas": (
+        "❓ Pregunta Incómoda",
+        [
+            "¿Qué es lo que más te atrae de una tentación que sientes que le falta a tu pareja?",
+            "Si tu pareja viera ahora mismo tus últimos mensajes en el grupo, ¿qué explicación tendrías que darle?",
+            "¿Quién de la villa crees que va a caer primero en la tentación y por qué?",
+            "¿Alguna vez has sentido celos reales desde que entraste en La Isla? Di de quién.",
+            "Si pudieras cambiar de pareja dentro de La Isla por un día, ¿a quién elegirías?",
+        ],
+    ),
+    "ojo": (
+        "👀 ¿A quién echas el ojo?",
+        [
+            "Tanto concursantes como tentaciones: mencionad con @ a la persona de la villa a la que más ojo le tenéis echado ahora mismo.",
+            "Confesión rápida: si esta noche hubiera fiesta en la villa, ¿con quién te quedarías hablando hasta las tantas?",
+            "Tentaciones al frente: decid a qué concursante veis más receptivo/a para caer hoy mismo.",
+            "Concursantes: ¿qué tentación os ha sorprendido más desde que empezó La Isla?",
+        ],
+    ),
+    "dosbandas": (
+        "🎭 ¿Quién juega a dos bandas?",
+        [
+            "Señalad sin miedo: ¿quién creéis que está quedando bien con su pareja delante de todos pero tonteando por detrás?",
+            "¿Qué tentación está intentando conquistar a más de una persona a la vez en la villa?",
+            "¿Quién está poniendo excusas para justificar que está jugando a dos bandas? Dad nombres.",
+            "Si tuvierais que apostar quién será el/la protagonista de la próxima alarma, ¿a quién señalaríais?",
+        ],
+    ),
+    "dilema": (
+        "⚖️ ¿Tu pareja o tu tentación?",
+        [
+            "Momento de mojarse: si tuvieras que elegir hoy mismo con quién pasar una cita a solas sin cámaras, ¿eliges tu pareja o tu tentación?",
+            "Si solo pudieras salvar a una persona de la expulsión en La Isla, ¿salvarías a tu pareja o a tu tentación?",
+            "¿Quién te entiende mejor ahora mismo dentro de La Isla: tu pareja o tu tentación?",
+        ],
+    ),
+    "reto": (
+        "💋 Reto Picante con Tentación",
+        [
+            "Elige a tu tentación favorita y dedícale una frase que haría sonar la alarma al instante.",
+            "Juego del Hielo: menciona a una tentación y decid qué haríais en una cita de 10 minutos sin cámaras.",
+            "Mirada de 15 segundos: concursante y tentación deben escribirse 3 palabras que describan la química que tienen.",
+            "Verdad o Reto: confiesa qué es lo más atrevido que harías con tu tentación si supieras que no hay imágenes.",
+        ],
+    ),
 }
 
-FRECUENCIAS = {
-    "menciones": {"etiqueta": "🔇 Solo menciones", "prob": 0.0},
-    "normal": {"etiqueta": "💬 Normal", "prob": 0.14},
-    "cotilla": {"etiqueta": "👀 Cotilla (habla mucho)", "prob": 0.35},
-}
+
+# --- GESTIÓN DE DATOS ---
+DEFAULT_BIENVENIDA = (
+    "🌴 Bienvenido/a a <b>La Isla</b>, {usuario}.\n"
+    "Aquí vienes a poner a prueba tu relación... "
+    "Prepárate, porque pronto habrá imágenes para ti."
+)
+
+DEFAULT_DESPEDIDA = (
+    "🚪 <b>{usuario}</b> ha abandonado La Isla.\n"
+    "La hoguera sigue encendida para los que se quedan..."
+)
+
+DEFAULT_REGLAS = (
+    "📋 <b>Reglas de La Isla:</b>\n"
+    "1. Respeto entre todos los participantes y tentaciones.\n"
+    "2. Prohibido el spam o contenido fuera de lugar.\n"
+    "3. Lo que pasa en las citas privadas queda registrado por Sandra.\n"
+    "4. Si necesitas ayuda, escribe <code>@admin</code> en el chat."
+)
 
 
-# --- PERSISTENCIA Y UTILIDADES ---
-def cargar_datos() -> dict:
-    por_defecto = {
-        "owner_id": None,
-        "owner_name": "Ángel",
+def ahora_es():
+    return datetime.now(ZONA_HORARIA)
+
+
+def cargar_datos():
+    base = {
+        "owner_id": int(ENV_OWNER_ID) if (ENV_OWNER_ID and ENV_OWNER_ID.isdigit()) else None,
+        "owner_name": "Propietaria del Grupo",
         "admins": [],
-        "grupo_id": None,
-        "personalidad": "adaptativo",
-        "frecuencia": "normal",
-        "supervision": True,
-        "bromas_foto": True,
-        "patrulla_fantasmas": True,
-        "juegos_activos": True,
-        "reglas_foto_id": None,
-        "alter_ego": None,
-        "texto_bienvenida": "👋 ¡Bienvenido/a a <b>El Refugio</b>, {usuario}! Ponte cómodo/a y échale un ojo a las /reglas antes de liarla.",
-        "texto_despedida": "🚪 {usuario} ha abandonado <b>El Refugio</b>. Cierra al salir, que entra corriente.",
-        "texto_reglas": (
-            "📜 <b>NORMAS DE EL REFUGIO</b>\n\n"
-            "1️⃣ Respeto entre miembros (los vaciles con gracia valen, el mal rollo no).\n"
-            "2️⃣ Prohibido pasar enlaces de spam o publicidad sin permiso de Ángel.\n"
-            "3️⃣ Nada de contenido ilegal o gore.\n"
-            "4️⃣ Lo que pasa en El Refugio se queda en El Refugio."
-        ),
-        "historial_chat": [],
-        "frases_miticas": [],
+        "parejas": [],
+        "tentaciones": [],
         "miembros": {},
-        "juego_activo": None,
+        "actividad": {},
+        "sala_privada": None,
+        "grupo_privado_id": None,
+        "grupo_principal_id": None,
+        "auto_pruebas": True,
+        "ultima_prueba_auto": "",
+        "ultima_prueba_titulo": "",
+        "prueba_principal_activa": None,
+        "texto_bienvenida": DEFAULT_BIENVENIDA,
+        "texto_despedida": DEFAULT_DESPEDIDA,
+        "texto_reglas": DEFAULT_REGLAS,
     }
-    if os.path.exists(DATA_FILE):
+    if os.path.exists(ARCHIVO_DATOS):
         try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                guardado = json.load(f)
-            for k, v in por_defecto.items():
-                if k not in guardado:
-                    guardado[k] = v
-            return guardado
+            with open(ARCHIVO_DATOS, "r", encoding="utf-8") as f:
+                cargado = json.load(f)
+                base.update(cargado)
         except Exception:
             pass
-    return por_defecto
+    for p in base["parejas"]:
+        if "puntos" not in p:
+            p["puntos"] = 0
+    return base
 
 
-def guardar_datos(datos: dict):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+def guardar_datos(datos):
+    with open(ARCHIVO_DATOS, "w", encoding="utf-8") as f:
         json.dump(datos, f, ensure_ascii=False, indent=2)
 
 
-def normalizar_texto(txt: str) -> str:
-    txt = txt.lower().strip().lstrip("@")
-    return "".join(c for c in unicodedata.normalize("NFD", txt) if unicodedata.category(c) != "Mn")
-
-
-def nombre_bonito(user) -> str:
+def nombre_usuario(user):
     if not user:
-        return "Alguien"
+        return "Usuario"
     if user.username:
         return f"@{user.username}"
-    return user.first_name or "Usuario"
+    return user.full_name or "Usuario"
 
 
-def mencion_usuario_html(miembro_info: dict) -> str:
-    uid = miembro_info["id"]
-    etiqueta = html.escape(miembro_info.get("etiqueta") or miembro_info.get("nombre") or "Usuario")
-    if etiqueta.startswith("@"):
-        return etiqueta
-    return f'<a href="tg://user?id={uid}">{etiqueta}</a>'
-
-
-def registrar_miembro(user, datos: dict, sumar_msg: bool = False):
-    if not user or user.is_bot or user.id == ANONYMOUS_ADMIN_ID:
+def registrar_miembro(user, datos):
+    if not user or user.is_bot:
         return
     uid = str(user.id)
-    actual = datos["miembros"].get(uid, {
+    datos["miembros"][uid] = {
         "id": user.id,
-        "nombre": user.first_name or "Usuario",
-        "etiqueta": nombre_bonito(user),
-        "mensajes": 0,
-        "ultima_vez": datetime.now().isoformat(),
-        "ultimo_aviso_fantasma": None,
-    })
-    actual["nombre"] = user.first_name or actual["nombre"]
-    actual["etiqueta"] = nombre_bonito(user)
-    if sumar_msg:
-        actual["mensajes"] = actual.get("mensajes", 0) + 1
-        actual["ultima_vez"] = datetime.now().isoformat()
-    elif "ultima_vez" not in actual:
-        actual["ultima_vez"] = datetime.now().isoformat()
-    datos["miembros"][uid] = actual
+        "nombre": user.full_name or nombre_usuario(user),
+        "user": nombre_usuario(user),
+    }
 
 
-async def tiene_foto_perfil(bot, uid: int) -> bool:
+async def obtener_id_creadora_grupo(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     try:
-        fotos = await bot.get_user_profile_photos(uid, limit=1)
-        return fotos.total_count > 0
-    except Exception:
+        admins = await context.bot.get_chat_administrators(chat_id)
+        for admin in admins:
+            if admin.status == "creator":
+                return admin.user.id, admin.user
+    except Exception as e:
+        logging.warning(f"No se pudo obtener la propietaria del grupo {chat_id}: {e}")
+    return None, None
+
+
+async def es_propietaria_grupo(
+    context: ContextTypes.DEFAULT_TYPE,
+    datos: dict,
+    user,
+    chat=None,
+    message=None,
+) -> bool:
+    es_grupo = bool(chat and chat.type in ("group", "supergroup"))
+    if es_grupo and chat.id != datos.get("grupo_privado_id"):
+        grupo_id = chat.id
+    else:
+        grupo_id = datos.get("grupo_principal_id")
+
+    if not grupo_id:
+        return False
+
+    # Si la propietaria del grupo envía un mensaje o comando en modo administradora anónima
+    if es_grupo and message and message.sender_chat and message.sender_chat.id == grupo_id:
+        creadora_id, creadora_user = await obtener_id_creadora_grupo(context, grupo_id)
+        cambio = False
+        if creadora_id and datos.get("owner_id") != creadora_id:
+            datos["owner_id"] = creadora_id
+            if creadora_user:
+                datos["owner_name"] = nombre_usuario(creadora_user)
+            cambio = True
+        if datos.get("grupo_principal_id") != grupo_id:
+            datos["grupo_principal_id"] = grupo_id
+            cambio = True
+        if cambio:
+            guardar_datos(datos)
         return True
 
-
-# --- PERMISOS E IDENTIDAD CAMALEÓNICA ---
-async def verificar_propietario(context: ContextTypes.DEFAULT_TYPE, datos: dict, user, chat=None) -> bool:
     if not user or user.is_bot:
         return False
-    if datos.get("owner_id") == user.id:
-        return True
-    if chat and chat.type in ("group", "supergroup"):
-        try:
-            miembro = await context.bot.get_chat_member(chat.id, user.id)
-            if miembro.status == ChatMember.OWNER:
+
+    # Verificación directa en Telegram del rango "creator" (Propietaria del grupo)
+    try:
+        miembro = await context.bot.get_chat_member(grupo_id, user.id)
+        if miembro.status == "creator":
+            cambio = False
+            if datos.get("owner_id") != user.id:
                 datos["owner_id"] = user.id
-                datos["owner_name"] = user.first_name or "Ángel"
-                datos["grupo_id"] = chat.id
+                datos["owner_name"] = nombre_usuario(user)
+                cambio = True
+            if es_grupo and chat.id != datos.get("grupo_privado_id") and datos.get("grupo_principal_id") != grupo_id:
+                datos["grupo_principal_id"] = grupo_id
+                cambio = True
+            if cambio:
                 guardar_datos(datos)
-                return True
-        except Exception:
-            pass
+            return True
+        return False
+    except Exception as e:
+        logging.warning(f"Error verificando propietaria del grupo: {e}")
+        return datos.get("owner_id") is not None and user.id == datos.get("owner_id")
+
+
+async def es_autorizada_grupo(
+    context: ContextTypes.DEFAULT_TYPE,
+    datos: dict,
+    user,
+    chat=None,
+    message=None,
+) -> bool:
+    if await es_propietaria_grupo(context, datos, user, chat=chat, message=message):
+        return True
+    if user and not user.is_bot and user.id in datos.get("admins", []):
+        return True
     return False
 
 
-async def es_autorizado(context: ContextTypes.DEFAULT_TYPE, datos: dict, user, chat=None) -> bool:
-    if not user:
-        return False
-    if user.id == ANONYMOUS_ADMIN_ID:
-        return True
-    if user.is_bot:
-        return False
-    if await verificar_propietario(context, datos, user, chat):
-        return True
-    if user.id in datos.get("admins", []):
-        return True
-    target_chat_id = chat.id if (chat and chat.type in ("group", "supergroup")) else datos.get("grupo_id")
-    if target_chat_id:
-        try:
-            miembro = await context.bot.get_chat_member(target_chat_id, user.id)
-            if miembro.status in (ChatMember.OWNER, ChatMember.ADMINISTRATOR):
-                return True
-        except Exception:
-            pass
-    return False
+async def verificar_propietaria_auto(update: Update, context: ContextTypes.DEFAULT_TYPE, datos: dict):
+    user = update.effective_user
+    chat = update.effective_chat
+    msg = update.effective_message
+    await es_propietaria_grupo(context, datos, user, chat=chat, message=msg)
 
 
-def buscar_miembro_por_nombre(datos: dict, nombre_buscado: str):
-    objetivo = normalizar_texto(nombre_buscado)
-    if not objetivo:
-        return None
-    for m in datos.get("miembros", {}).values():
-        nom = normalizar_texto(m.get("nombre", ""))
-        etq = normalizar_texto(m.get("etiqueta", ""))
-        if objetivo == nom or objetivo == etq:
-            return m
-    for m in datos.get("miembros", {}).values():
-        nom = normalizar_texto(m.get("nombre", ""))
-        etq = normalizar_texto(m.get("etiqueta", ""))
-        if len(objetivo) >= 3 and (objetivo in nom or objetivo in etq or (nom and nom in objetivo)):
-            return m
+def es_autorizada_sync(user_id, datos):
+    return (datos.get("owner_id") is not None and user_id == datos.get("owner_id")) or user_id in datos.get("admins", [])
+
+
+def obtener_concursantes(datos):
+    lista = []
+    for p in datos["parejas"]:
+        for persona in (p["p1"], p["p2"]):
+            if persona not in lista:
+                lista.append(persona)
+    return lista
+
+
+def registrar_evento_concursante(nombre_concursante: str, texto_evento: str, datos: dict, sumar_msg: bool = False):
+    clave = nombre_concursante.strip().lower()
+    if clave not in datos["actividad"]:
+        datos["actividad"][clave] = {
+            "nombre": nombre_concursante.strip(),
+            "mensajes": 0,
+            "eventos": [],
+        }
+    if sumar_msg:
+        datos["actividad"][clave]["mensajes"] += 1
+    if texto_evento:
+        hora = ahora_es().strftime("%d/%m %H:%M")
+        datos["actividad"][clave]["eventos"].append(f"[{hora}] {texto_evento}")
+        datos["actividad"][clave]["eventos"] = datos["actividad"][clave]["eventos"][-15:]
+
+
+def buscar_id_por_nombre(nombre_buscado: str, datos: dict):
+    objetivo = nombre_buscado.strip().lower()
+    for uid, info in datos["miembros"].items():
+        if info["user"].lower() == objetivo or info["nombre"].lower() == objetivo:
+            return info["id"]
     return None
 
 
-async def extraer_identidad_ia(texto: str, owner_name: str) -> dict:
-    if GEMINI_API_KEY:
-        prompt = (
-            "Analiza esta orden dada a un bot de Telegram y devuelve ÚNICAMENTE un JSON válido sin texto extra ni markdown:\n"
-            f"Orden: \"{texto}\"\n"
-            "Campos requeridos:\n"
-            "- \"nombre\": nombre o personaje que el bot debe adoptar (si dice 'eres yo' o 'como yo', pon exactamente \"YO\").\n"
-            "- \"tono\": \"dulce\" si pide hablar dulce/cariñoso, \"hdp\" si pide ser cabrón/borde/duro, \"adaptativo\" si pide normal, o null si no especifica.\n"
-            "- \"instruccion\": el resto de indicaciones de comportamiento que pide (o cadena vacía \"\")."
-        )
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 150},
-        }
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            for modelo in GEMINI_MODELS:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={GEMINI_API_KEY}"
-                try:
-                    resp = await client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-                        raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
-                        parsed = json.loads(raw)
-                        if parsed.get("nombre"):
-                            return parsed
-                except Exception:
-                    pass
-
-    m = re.search(
-        r"(?i)(?:te llamas|eres|vas a ser|ser[aá]s|hazte pasar por|imita a|tu nombre (?:hoy |ahora )?es)\s+([^\.,;!?\n]+)",
-        texto,
-    )
-    nombre = "Alguien"
-    instruccion = ""
-    if m:
-        resto = m.group(1).strip()
-        partes = re.split(r"(?i)\s+y\s+(?:quiero|que|habla|pon|haz|sé|se)\b", resto, maxsplit=1)
-        nombre = partes[0].strip()
-        if len(partes) > 1:
-            instruccion = partes[1].strip()
-    tono = None
-    if re.search(r"(?i)\bdulce|cariños|majo\b", texto):
-        tono = "dulce"
-    elif re.search(r"(?i)\bhdp|cabr[oó]n|borde|a raya|duro\b", texto):
-        tono = "hdp"
-    return {"nombre": nombre, "tono": tono, "instruccion": instruccion}
+def formatear_texto_usuario(plantilla: str, mencion_html: str) -> str:
+    if "{usuario}" in plantilla:
+        return plantilla.replace("{usuario}", mencion_html)
+    return f"{plantilla}\n\n👤 {mencion_html}"
 
 
-async def procesar_cambio_identidad(update: Update, context: ContextTypes.DEFAULT_TYPE, datos: dict, user, texto: str) -> bool:
-    bot_info = await context.bot.get_me()
-    alter_actual = datos.get("alter_ego")
-    patrones_nombre = [r"\bvex\b", rf"@{re.escape(bot_info.username)}"]
-    if alter_actual and alter_actual.get("nombre"):
-        patrones_nombre.append(rf"\b{re.escape(alter_actual['nombre'])}\b")
+# --- GENERADOR DE IMAGEN VISUAL "TABLET DE LA ISLA" ---
+def generar_imagen_tablet(nombre: str, pareja_info: str, tentadores: list, info_act: dict):
+    if not TIENE_PIL:
+        return None
 
-    es_mencion = any(re.search(rf"(?i){p}", texto) for p in patrones_nombre)
-    es_reply = bool(
-        update.effective_message.reply_to_message
-        and update.effective_message.reply_to_message.from_user
-        and update.effective_message.reply_to_message.from_user.id == bot_info.id
-    )
-    if not es_mencion and not es_reply:
-        return False
+    ancho, alto = 900, 1120
+    img = Image.new("RGB", (ancho, alto), color=(18, 12, 24))
+    draw = ImageDraw.Draw(img)
 
-    if re.search(r"(?i)\b(vuelve a ser vex|vuelve a ser t[uú]|deja de imitar|s[eé] t[uú] mismo|qu[ií]tate el disfraz)\b", texto):
-        if not await es_autorizado(context, datos, user, update.effective_chat):
-            return False
-        datos["alter_ego"] = None
-        guardar_datos(datos)
-        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-        resp = await consultar_ia(
-            datos,
-            "Acabas de quitarte el disfraz y vuelves a ser VEX otra vez. Di una frase corta anunciando que ya has vuelto a ser tú.",
-            incluir_historial=False,
-        )
-        await update.effective_message.reply_text(f"🤖 {resp}")
-        return True
+    draw.rectangle([20, 20, ancho - 20, alto - 20], outline=(235, 168, 52), width=5)
+    draw.rectangle([34, 34, ancho - 34, alto - 34], outline=(180, 50, 50), width=2)
 
-    patron_orden = (
-        r"(?i)\b(?:hoy|esta semana|ahora|de momento|a partir de ahora|por hoy)?\s*"
-        r"(?:te llamas|eres|vas a ser|ser[aá]s|hazte pasar por|imita a|ponte en el papel de|tu nombre (?:hoy |ahora )?es)\b"
-    )
-    if not re.search(patron_orden, texto):
-        return False
+    draw.rectangle([36, 36, ancho - 36, 175], fill=(42, 18, 32))
+    font_titulo = ImageFont.load_default()
 
-    if not await es_autorizado(context, datos, user, update.effective_chat):
-        await update.effective_message.reply_text("⛔ Solo Ángel o los admins pueden cambiarme el nombre o la identidad.")
-        return True
+    draw.text((65, 62), "TABLET OFICIAL DE LA ISLA  |  ARCHIVO CONFIDENCIAL", fill=(235, 168, 52), font=font_titulo)
+    draw.text((65, 102), f"HAY MAS IMAGENES PARA: {nombre.upper()}", fill=(255, 255, 255), font=font_titulo)
+    draw.text((65, 138), f"Informe generado por Sandra  •  {ahora_es().strftime('%d/%m/%Y %H:%M')}", fill=(200, 180, 190), font=font_titulo)
 
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    info_id = await extraer_identidad_ia(texto, datos.get("owner_name", "Ángel"))
-    nombre_raw = str(info_id.get("nombre", "")).strip()
-    tono = info_id.get("tono")
-    instruccion = str(info_id.get("instruccion", "")).strip()
+    draw.rectangle([55, 200, ancho - 55, 345], fill=(30, 22, 40), outline=(95, 65, 110), width=2)
+    draw.text((75, 218), f"CONCURSANTE: {nombre}", fill=(255, 220, 130), font=font_titulo)
+    draw.text((75, 250), f"PAREJA Y ESTADO: {pareja_info}", fill=(230, 230, 240), font=font_titulo)
+    tent_txt = ", ".join(tentadores) if tentadores else "Ninguna tentacion asignada aun"
+    draw.text((75, 282), f"TENTACION EN VILLA: {tent_txt}", fill=(255, 130, 130), font=font_titulo)
+    msgs = info_act.get("mensajes", 0)
+    draw.text((75, 314), f"ACTIVIDAD REGISTRADA EN LA ISLA: {msgs} intervenciones", fill=(150, 230, 180), font=font_titulo)
 
-    if tono in ("dulce", "hdp", "adaptativo"):
-        datos["personalidad"] = tono
+    draw.rectangle([55, 370, ancho - 55, alto - 95], fill=(24, 18, 32), outline=(235, 168, 52), width=2)
+    draw.text((75, 390), "ESCENAS Y MOMENTOS CAPTADOS EN LA VILLA:", fill=(235, 168, 52), font=font_titulo)
+    draw.line([(75, 415), (ancho - 75, 415)], fill=(120, 85, 40), width=2)
 
-    es_angel = normalizar_texto(nombre_raw) in ("yo", "mi", "ángel", "angel") and (
-        user.id == datos.get("owner_id") or user.id == ANONYMOUS_ADMIN_ID or normalizar_texto(nombre_raw) in ("yo", "mi")
-    )
-
-    if es_angel:
-        nombre_final = datos.get("owner_name") or (user.first_name if user.id != ANONYMOUS_ADMIN_ID else "Ángel")
-        datos["alter_ego"] = {
-            "nombre": nombre_final,
-            "es_miembro": True,
-            "miembro_id": user.id,
-            "miembro_etiqueta": nombre_final,
-            "es_angel": True,
-            "instruccion": instruccion,
-        }
-        guardar_datos(datos)
-        saludo = await consultar_ia(
-            datos,
-            f"Ángel te acaba de ordenar que hoy te hagas pasar por ÉL ({nombre_final}) en el grupo. "
-            f"Saluda al grupo empezando por algo como '¡Hola chicos, soy {nombre_final}!' y cumple su orden: '{instruccion or 'mantener el orden en el grupo'}'.",
-            incluir_historial=False,
-        )
-        await update.effective_message.reply_text(f"👑 {saludo}")
-        return True
-
-    miembro_encontrado = buscar_miembro_por_nombre(datos, nombre_raw)
-    if miembro_encontrado:
-        nombre_final = miembro_encontrado.get("nombre") or nombre_raw
-        etiqueta_m = miembro_encontrado.get("etiqueta") or nombre_final
-        frases_m = [
-            f["texto"] for f in datos.get("frases_miticas", [])
-            if f.get("autor_id") == miembro_encontrado["id"]
-        ][-5:]
-        datos["alter_ego"] = {
-            "nombre": nombre_final,
-            "es_miembro": True,
-            "miembro_id": miembro_encontrado["id"],
-            "miembro_etiqueta": etiqueta_m,
-            "es_angel": False,
-            "instruccion": instruccion,
-        }
-        guardar_datos(datos)
-        extra_frases = f" Frases típicas suyas en el grupo: {frases_m}." if frases_m else ""
-        saludo = await consultar_ia(
-            datos,
-            f"Te acaban de decir que hoy te llamas '{nombre_final}' y eres {etiqueta_m}, que ES miembro real de este grupo. "
-            f"Preséntate al grupo diciendo '¡Hola chicos, soy {nombre_final}!' y vacílale con mucha gracia imitándole o metiéndote con él/ella.{extra_frases} "
-            f"Instrucción extra de Ángel: '{instruccion}'.",
-            incluir_historial=False,
-        )
-        await update.effective_message.reply_text(f"🎭 {saludo}")
-        return True
-
-    nombre_final = nombre_raw.capitalize() if nombre_raw else "VEX"
-    datos["alter_ego"] = {
-        "nombre": nombre_final,
-        "es_miembro": False,
-        "miembro_id": None,
-        "miembro_etiqueta": None,
-        "es_angel": False,
-        "instruccion": instruccion,
-    }
-    guardar_datos(datos)
-    saludo = await consultar_ia(
-        datos,
-        f"Te acaban de decir que hoy te llamas '{nombre_final}' (un personaje externo que no está en el grupo). "
-        f"Saluda al grupo presentándote como '{nombre_final}' y actúa según tu personalidad actual y esta instrucción: '{instruccion}'.",
-        incluir_historial=False,
-    )
-    await update.effective_message.reply_text(f"🎭 {saludo}")
-    return True
-
-
-# --- CEREBRO IA (TEXTO, VISIÓN E IDENTIDAD ACTIVA) ---
-async def consultar_ia(
-    datos: dict,
-    instruccion: str,
-    incluir_historial: bool = True,
-    imagen_bytes: bytes = None,
-    max_tokens: int = 240,
-    usar_personalidad: bool = True,
-) -> str:
-    modo = datos.get("personalidad", "adaptativo")
-    system_prompt = PERSONALIDADES.get(modo, PERSONALIDADES["adaptativo"])["prompt"] if usar_personalidad else ""
-
-    alter_ctx = ""
-    alter = datos.get("alter_ego")
-    if usar_personalidad and alter and alter.get("nombre"):
-        nom_a = alter["nombre"]
-        inst_a = alter.get("instruccion") or "actúa de forma natural según tu personalidad"
-        if alter.get("es_angel"):
-            alter_ctx = (
-                f"\n\nROL ACTIVO: Ahora mismo te haces pasar por {nom_a} (el creador y jefe de El Refugio). "
-                f"Habla en primera persona como si fueras {nom_a} y sigue esta orden suya: {inst_a}."
-            )
-        elif alter.get("es_miembro"):
-            etq_a = alter.get("miembro_etiqueta", nom_a)
-            frases_a = [
-                f["texto"] for f in datos.get("frases_miticas", [])
-                if f.get("autor_id") == alter.get("miembro_id")
-            ][-4:]
-            ctx_frases = f" Frases reales suyas para imitarle o vacilarle: {frases_a}." if frases_a else ""
-            alter_ctx = (
-                f"\n\nROL ACTIVO: Ahora mismo te llamas '{nom_a}' y te haces pasar por {etq_a} (miembro del grupo). "
-                f"Habla como si fueras {nom_a}, vacílale con humor y sigue esta orden de Ángel: {inst_a}.{ctx_frases}"
-            )
-        else:
-            alter_ctx = (
-                f"\n\nROL ACTIVO: Ahora mismo te llamas '{nom_a}' y actúas bajo ese nombre/personaje. "
-                f"Sigue esta indicación de Ángel: {inst_a}."
-            )
-
-    reglas_ctx = ""
-    if usar_personalidad and datos.get("texto_reglas"):
-        reglas_ctx = f"\n\nNormas actuales de El Refugio (tenlas en cuenta):\n{datos['texto_reglas'][:500]}"
-
-    contexto_chat = ""
-    if incluir_historial and datos.get("historial_chat"):
-        ultimos = datos["historial_chat"][-15:]
-        lineas = [f"- {m['autor']}: {m['texto']}" for m in ultimos]
-        contexto_chat = "\n\nÚltimos mensajes del grupo para contexto:\n" + "\n".join(lineas)
-
-    prompt_final = f"{system_prompt}{alter_ctx}{reglas_ctx}{contexto_chat}\n\nTarea actual: {instruccion}".strip()
-
-    if GEMINI_API_KEY:
-        parts = [{"text": prompt_final}]
-        if imagen_bytes:
-            b64 = base64.b64encode(imagen_bytes).decode("utf-8")
-            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
-
-        payload = {
-            "contents": [{"parts": parts}],
-            "generationConfig": {
-                "temperature": 0.85 if usar_personalidad else 0.2,
-                "maxOutputTokens": max_tokens,
-            },
-        }
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            for modelo in GEMINI_MODELS:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={GEMINI_API_KEY}"
-                try:
-                    resp = await client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        texto = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                        if texto:
-                            return texto
-                    else:
-                        logger.warning("Modelo %s devolvió %s: %s", modelo, resp.status_code, resp.text[:140])
-                except Exception as e:
-                    logger.error("Error conectando con %s: %s", modelo, e)
-
-    if modo == "dulce":
-        return random.choice([
-            "¡Aquí estoy para lo que necesitéis en El Refugio! 💕",
-            "Me encanta el buen rollo que tenéis hoy por aquí ✨",
-            "¡Qué grandes sois! Contad conmigo para cualquier cosa 😊",
-        ])
-    return random.choice([
-        "Mucho texto y poca acción veo yo hoy por aquí... 😈",
-        "¿De verdad me invocáis para esto? Venga, curráoslo un poco más.",
-        "Ángel me paga poco para aguantar estas conversaciones, pero venga, os escucho.",
-    ])
-
-
-# --- GENERADOR DE MEMES CON FOTO DE PERFIL ---
-def cargar_fuente(tam: int):
-    rutas = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-    ]
-    for r in rutas:
-        if os.path.exists(r):
-            try:
-                return ImageFont.truetype(r, tam)
-            except Exception:
-                pass
-    return ImageFont.load_default()
-
-
-async def crear_montaje_meme(bot, miembro_info: dict, modo: str) -> io.BytesIO:
-    uid = miembro_info["id"]
-    nombre = miembro_info.get("nombre", "Usuario")
-
-    foto_img = None
-    try:
-        fotos = await bot.get_user_profile_photos(uid, limit=1)
-        if fotos.total_count > 0:
-            file_id = fotos.photos[0][-1].file_id
-            tg_file = await bot.get_file(file_id)
-            bio = io.BytesIO()
-            await tg_file.download_to_memory(bio)
-            bio.seek(0)
-            foto_img = Image.open(bio).convert("RGB")
-    except Exception:
-        pass
-
-    if foto_img is None:
-        foto_img = Image.new("RGB", (340, 340), (55, 65, 81))
-        d_av = ImageDraw.Draw(foto_img)
-        inicial = nombre[0].upper() if nombre else "?"
-        d_av.text((130, 110), inicial, fill=(255, 255, 255), font=cargar_fuente(110))
-
-    plantillas = [
-        ("🚨 SE BUSCA EN EL REFUGIO 🚨", "Sospechoso habitual de liar el chat", (153, 27, 27)),
-        ("🛋️ MUEBLE OFICIAL DEL GRUPO 🛋️", "Lleva más horas leyendo que hablando", (30, 58, 138)),
-        ("⚠️ ALERTA DE SALSEO ⚠️", "Peligro extremo cuando se conecta", (146, 64, 14)),
-        ("👑 PERSONAJE DEL DÍA 👑", "Premio honorífico de El Refugio", (88, 28, 135)),
-    ]
-    if modo == "dulce":
-        plantillas = [
-            ("💖 ESTRELLA DE EL REFUGIO 💖", "Patrimonio protegido de este grupo", (157, 23, 77)),
-            ("✨ BUENA VIBRA CERTIFICADA ✨", "Imprescindible en este chat", (6, 95, 70)),
+    eventos = info_act.get("eventos", [])
+    if not eventos:
+        eventos = [
+            f"• {nombre} mantiene la calma en la villa por ahora.",
+            "• Sandra sigue vigilando cada mensaje, cita y acercamiento.",
         ]
 
-    titulo, subtitulo, color_banner = random.choice(plantillas)
+    y = 435
+    for ev in eventos[-10:]:
+        lineas_envueltas = textwrap.wrap(ev, width=92)
+        for linea in lineas_envueltas:
+            if y > alto - 130:
+                break
+            draw.text((75, y), linea, fill=(240, 240, 245), font=font_titulo)
+            y += 24
+        y += 10
 
-    lienzo = Image.new("RGB", (720, 760), (17, 24, 39))
-    draw = ImageDraw.Draw(lienzo)
+    draw.text((65, alto - 68), "La Isla de las Tentaciones  •  Todo queda grabado por Sandra", fill=(180, 160, 175), font=font_titulo)
 
-    draw.rectangle([0, 0, 720, 115], fill=color_banner)
-    draw.text((45, 38), titulo, fill=(255, 255, 255), font=cargar_fuente(32))
-
-    foto_red = ImageOps.fit(foto_img, (380, 380))
-    draw.rectangle([162, 147, 558, 543], outline=color_banner, width=8)
-    lienzo.paste(foto_red, (170, 155))
-
-    draw.text((60, 575), f"Sujeto: {nombre[:24]}", fill=(250, 204, 21), font=cargar_fuente(34))
-    draw.text((60, 630), subtitulo, fill=(229, 231, 235), font=cargar_fuente(24))
-    draw.text((60, 695), "Generado por VEX IA • El Refugio", fill=(156, 163, 175), font=cargar_fuente(18))
-
-    salida = io.BytesIO()
-    salida.name = "vex_broma.png"
-    lienzo.save(salida, format="PNG")
-    salida.seek(0)
-    return salida
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    buffer.seek(0)
+    return buffer
 
 
-async def enviar_broma_foto_grupo(bot, datos: dict, chat_id: int) -> bool:
-    miembros = list(datos.get("miembros", {}).values())
-    if not miembros:
-        return False
-    elegido = random.choice(miembros)
-    imagen = await crear_montaje_meme(bot, elegido, datos.get("personalidad", "adaptativo"))
-    comentario = await consultar_ia(
-        datos,
-        f"Acabas de hacer un montaje meme con la foto de perfil de {elegido['etiqueta']} para gastarle una broma en el grupo. "
-        "Escribe un comentario corto y gracioso acompañando la foto.",
-        incluir_historial=False,
-    )
-    await bot.send_photo(
-        chat_id=chat_id,
-        photo=imagen,
-        caption=f"📸 <b>Momento VEX:</b> {mencion_usuario_html(elegido)}\n\n{html.escape(comentario)}",
-        parse_mode="HTML",
-    )
-    return True
+# --- MENÚ PRINCIPAL ---
+def teclado_principal():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("⚙️ Configuración", callback_data="menu_config"),
+            InlineKeyboardButton("📜 Comandos", callback_data="menu_comandos"),
+        ],
+        [
+            InlineKeyboardButton("🔥 Hoguera", callback_data="menu_hoguera"),
+            InlineKeyboardButton("📱 Imágenes", callback_data="menu_imagenes"),
+        ],
+        [
+            InlineKeyboardButton("💑 Parejas", callback_data="menu_parejas"),
+            InlineKeyboardButton("🍎 Tentaciones", callback_data="menu_tentaciones"),
+        ],
+        [
+            InlineKeyboardButton("💘 Citas (Privado)", callback_data="menu_citas"),
+            InlineKeyboardButton("🎯 Pruebas", callback_data="menu_pruebas"),
+        ],
+        [
+            InlineKeyboardButton("🏆 Ranking", callback_data="menu_ranking"),
+            InlineKeyboardButton("📋 Reglas", callback_data="menu_reglas"),
+        ],
+        [
+            InlineKeyboardButton("👋 Bienvenida", callback_data="menu_bienvenida"),
+            InlineKeyboardButton("🚪 Despedida", callback_data="menu_despedida"),
+        ],
+    ])
 
 
-# --- CAZA DE FANTASMAS Y USUARIOS SIN FOTO ---
-async def patrullar_fantasmas_y_sin_foto(bot, datos: dict, chat_id: int, manual: bool = False) -> bool:
-    miembros = list(datos.get("miembros", {}).values())
-    if not miembros:
-        return False
+TEXTO_START = (
+    "Bienvenidos a La Isla. Soy Sandra.\n"
+    "Pulsa sobre el botón que desees para ver lo que puedes hacer aquí."
+)
 
-    ahora = datetime.now()
-    candidatos = []
 
-    for m in miembros:
-        uid = m["id"]
-        sin_foto = not await tiene_foto_perfil(bot, uid)
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mensaje = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not mensaje:
+        return
 
-        horas_callado = 0.0
-        try:
-            ult = datetime.fromisoformat(m.get("ultima_vez", ahora.isoformat()))
-            horas_callado = (ahora - ult).total_seconds() / 3600.0
-        except Exception:
-            pass
+    datos = cargar_datos()
+    if user:
+        registrar_miembro(user, datos)
 
-        es_mudo = (m.get("mensajes", 0) == 0) or (horas_callado >= 24)
-        if not sin_foto and not es_mudo:
+    if chat and chat.type == "private" and not datos.get("grupo_principal_id"):
+        await mensaje.reply_html(
+            "⛔ Para activar Sandra, la <b>propietaria del grupo</b> debe añadir este bot como administrador en el grupo y escribir <code>/start</code> dentro del grupo."
+        )
+        return
+
+    if not await es_autorizada_grupo(context, datos, user, chat=chat, message=mensaje):
+        await mensaje.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden usar /start y el panel de Sandra.")
+        return
+
+    guardar_datos(datos)
+    await mensaje.reply_text(TEXTO_START, reply_markup=teclado_principal())
+
+
+# --- BIENVENIDA Y DESPEDIDA AUTOMÁTICAS ---
+async def bienvenida(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mensaje = update.effective_message
+    if not mensaje or not mensaje.new_chat_members:
+        return
+
+    datos = cargar_datos()
+    for miembro in mensaje.new_chat_members:
+        if miembro.is_bot:
             continue
-
-        if not manual and m.get("ultimo_aviso_fantasma"):
-            try:
-                ult_av = datetime.fromisoformat(m["ultimo_aviso_fantasma"])
-                if (ahora - ult_av).total_seconds() < 10 * 3600:
-                    continue
-            except Exception:
-                pass
-
-        candidatos.append((m, sin_foto, es_mudo, int(horas_callado)))
-
-    if not candidatos:
-        if manual:
-            ordenados = sorted(miembros, key=lambda x: x.get("mensajes", 0))
-            elegido = ordenados[0]
-            candidatos.append((elegido, not await tiene_foto_perfil(bot, elegido["id"]), True, 0))
-        else:
-            return False
-
-    m, sin_foto, es_mudo, horas = random.choice(candidatos)
-    m["ultimo_aviso_fantasma"] = ahora.isoformat()
+        registrar_miembro(miembro, datos)
+        texto_b = formatear_texto_usuario(datos["texto_bienvenida"], miembro.mention_html())
+        texto_final = f"{texto_b}\n\n{datos['texto_reglas']}"
+        await mensaje.reply_html(texto_final)
     guardar_datos(datos)
 
-    if sin_foto and es_mudo:
-        motivo = (
-            f"El usuario {m['nombre']} NO tiene foto de perfil (va de incógnito sin avatar) "
-            f"y además lleva un montón sin hablar ({m.get('mensajes', 0)} mensajes en total)."
+
+async def despedida(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mensaje = update.effective_message
+    if not mensaje or not mensaje.left_chat_member:
+        return
+
+    miembro = mensaje.left_chat_member
+    if miembro.is_bot:
+        return
+
+    datos = cargar_datos()
+    nombre_html = html.escape(miembro.full_name or nombre_usuario(miembro))
+    texto_final = formatear_texto_usuario(datos["texto_despedida"], nombre_html)
+    await mensaje.reply_html(texto_final)
+
+
+# --- TEXTOS Y TECLADOS ---
+def texto_comandos():
+    return (
+        "📜 <b>Comandos de La Isla:</b>\n\n"
+        "<b>👑 Solo Propietaria del Grupo / Administradoras:</b>\n"
+        "• /start - Abrir panel principal de Sandra\n"
+        "• /crearpareja - Crear una pareja (ej: <code>/crearpareja @Ana y @Juan</code>)\n"
+        "• /creartentacion - Asignar tentación a un concursante\n"
+        "• /pruebaprincipal - Activar y lanzar Prueba Principal (+25 pts)\n"
+        "• /finpruebaprincipal - Finalizar Prueba Principal y pausar auto\n"
+        "• /pruebas - Menú de pruebas, tentaciones y puntos\n"
+        "• /cita - Abrir cita privada con tiempo o manual\n"
+        "• /fincita - Cerrar la cita o sala privada actual\n"
+        "• /hoguera - Abrir hogueras de La Isla\n"
+        "• /imagenes - Generar imágenes acumuladas de un concursante\n"
+        "• /addadmin - Dar permiso de administradora en Sandra\n\n"
+        "<b>👥 Para todos en el grupo:</b>\n"
+        "• /ranking - Ver la clasificación de puntos de La Isla\n"
+        "• /pareja - Ver estado y puntos de las parejas\n"
+        "• /tentacion - Ver tentadores y a por quién van\n"
+        "• /reglas o /rules - Ver las reglas del grupo\n"
+        "• <code>@admin</code> - Avisar y mencionar a la propietaria"
+    )
+
+
+def texto_parejas(datos):
+    if not datos["parejas"]:
+        return (
+            "💑 <b>Parejas de La Isla</b>\n\n"
+            "Todavía no hay parejas creadas.\n"
+            "Usa /crearpareja para añadir la primera."
         )
-        etiqueta_motivo = "👻🫥 <b>ALERTA DE FANTASMA SIN FOTO</b>"
-    elif sin_foto:
-        motivo = (
-            f"El usuario {m['nombre']} NO tiene foto de perfil puesta en Telegram (va con el círculo vacío / foto oculta)."
+
+    lineas = ["💑 <b>Parejas de La Isla</b>\n"]
+    for i, p in enumerate(datos["parejas"], start=1):
+        p1 = p["p1"]
+        p2 = p["p2"]
+        estado = p.get("estado", "💚 Van bien")
+        puntos = p.get("puntos", 0)
+
+        tent_p1 = [t["tentador"] for t in datos["tentaciones"] if t["objetivo"].lower() == p1.lower()]
+        tent_p2 = [t["tentador"] for t in datos["tentaciones"] if t["objetivo"].lower() == p2.lower()]
+
+        txt_t1 = ", ".join(html.escape(x) for x in tent_p1) if tent_p1 else "Ninguna aún"
+        txt_t2 = ", ".join(html.escape(x) for x in tent_p2) if tent_p2 else "Ninguna aún"
+
+        lineas.append(
+            f"<b>{i}. {html.escape(p1)} y {html.escape(p2)}</b> — 🏆 <b>{puntos} pts</b>\n"
+            f"   • Estado: {estado}\n"
+            f"   • Tentación de {html.escape(p1)}: {txt_t1}\n"
+            f"   • Tentación de {html.escape(p2)}: {txt_t2}\n"
         )
-        etiqueta_motivo = "🫥 <b>DETECTOR DE SIN-FOTO</b>"
+    return "\n".join(lineas)
+
+
+def texto_ranking(datos):
+    if not datos["parejas"]:
+        return "🏆 <b>Ranking de Puntos de La Isla</b>\n\nTodavía no hay parejas registradas en la clasificación."
+    ordenadas = sorted(datos["parejas"], key=lambda x: x.get("puntos", 0), reverse=True)
+    medallas = ["🥇", "🥈", "🥉"]
+    lineas = ["🏆 <b>Ranking de Puntos de La Isla</b>\n"]
+    for idx, p in enumerate(ordenadas):
+        icono = medallas[idx] if idx < 3 else f"{idx + 1}."
+        lineas.append(
+            f"{icono} <b>{html.escape(p['p1'])} y {html.escape(p['p2'])}</b>: "
+            f"<b>{p.get('puntos', 0)} pts</b> ({p.get('estado', '💚 Van bien')})"
+        )
+    return "\n".join(lineas)
+
+
+def teclado_ranking(datos, user_id: int):
+    botones = []
+    if es_autorizada_sync(user_id, datos):
+        if datos["parejas"]:
+            botones.append([
+                InlineKeyboardButton(f"🏆 Dar +{PUNTOS_PRINCIPAL} pts", callback_data=f"darpuntos_{PUNTOS_PRINCIPAL}"),
+                InlineKeyboardButton(f"⭐ Dar +{PUNTOS_SECUNDARIA} pts", callback_data=f"darpuntos_{PUNTOS_SECUNDARIA}"),
+            ])
+        botones.append([InlineKeyboardButton("🎯 Ir a Pruebas", callback_data="menu_pruebas")])
+        botones.append([InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")])
     else:
-        motivo = (
-            f"El usuario {m['nombre']} lleva {max(horas, 24)} horas callado en modo mueble leyendo el grupo sin decir ni mu."
+        botones.append([InlineKeyboardButton("🔄 Actualizar Ranking", callback_data="menu_ranking")])
+    return InlineKeyboardMarkup(botones)
+
+
+def texto_tentaciones(datos):
+    if not datos["tentaciones"]:
+        return (
+            "🍎 <b>Tentaciones de La Isla</b>\n\n"
+            "Todavía no hay tentaciones registradas.\n"
+            "Usa /creartentacion para elegir a quién quieres tentar."
         )
-        etiqueta_motivo = "👻 <b>DETECTOR DE FANTASMAS</b>"
 
-    comentario = await consultar_ia(
-        datos,
-        f"{motivo} Dirígete directamente a él/ella en el grupo para darle un toque gracioso o meterle caña según tu personalidad actual.",
-        incluir_historial=False,
-    )
-
-    mencion = mencion_usuario_html(m)
-    await bot.send_message(
-        chat_id=chat_id,
-        text=f"{etiqueta_motivo}\n\n👉 {mencion}: {html.escape(comentario)}",
-        parse_mode="HTML",
-    )
-    return True
+    lineas = ["🍎 <b>Tentaciones de La Isla</b>\n"]
+    for i, t in enumerate(datos["tentaciones"], start=1):
+        tentador = html.escape(t["tentador"])
+        objetivo = html.escape(t["objetivo"])
+        lineas.append(f"{i}. 🍎 <b>{tentador}</b> va a por <b>{objetivo}</b>")
+    return "\n".join(lineas)
 
 
-# --- MINIJUEGO: ¿QUIÉN DIJO QUÉ? ---
-async def lanzar_juego_quien_dijo(bot, datos: dict, chat_id: int) -> bool:
-    frases = datos.get("frases_miticas", [])
-    miembros = list(datos.get("miembros", {}).values())
-    if len(frases) < 1 or len(miembros) < 2:
-        return False
+def teclado_hogueras():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("1ª Hoguera de chicas", callback_data="hog_1")],
+        [InlineKeyboardButton("2ª Hoguera de chicos", callback_data="hog_2")],
+        [InlineKeyboardButton("3ª Hoguera de confrontación (Privado)", callback_data="hog_3")],
+        [InlineKeyboardButton("4ª Hoguera final (Decisión)", callback_data="hog_4")],
+        [InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")],
+    ])
 
-    elegida = random.choice(frases)
-    autor_id = elegida["autor_id"]
-    autor_nombre = elegida["autor"]
 
-    otros = [m for m in miembros if m["id"] != autor_id]
-    random.shuffle(otros)
-    opciones = [{"id": autor_id, "nombre": autor_nombre}]
-    for o in otros[:3]:
-        opciones.append({"id": o["id"], "nombre": o["etiqueta"]})
-    random.shuffle(opciones)
+def teclado_imagenes(datos):
+    concursantes = obtener_concursantes(datos)
+    botones = []
+    fila = []
+    for idx, nombre in enumerate(concursantes):
+        fila.append(InlineKeyboardButton(f"👤 {nombre}", callback_data=f"img_{idx}"))
+        if len(fila) == 2:
+            botones.append(fila)
+            fila = []
+    if fila:
+        botones.append(fila)
+    botones.append([InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")])
+    return InlineKeyboardMarkup(botones)
 
-    datos["juego_activo"] = {
-        "autor_id": autor_id,
-        "autor_nombre": autor_nombre,
-        "frase": elegida["texto"],
-        "votantes": [],
+
+def teclado_menu_pruebas(datos):
+    auto_activo = datos.get("auto_pruebas", True)
+    estado_auto = "🟢 Auto L-X-V 11:00: ACTIVADO" if auto_activo else "🔴 Auto L-X-V 11:00: PAUSADO"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🔥 Lanzar Prueba Principal (+{PUNTOS_PRINCIPAL} pts)", callback_data="lanzar_principal")],
+        [InlineKeyboardButton(estado_auto, callback_data="toggle_autopruebas")],
+        [
+            InlineKeyboardButton("❓ Preguntas (+10)", callback_data="sec_preguntas"),
+            InlineKeyboardButton("👀 ¿A quién echas el ojo?", callback_data="sec_ojo"),
+        ],
+        [
+            InlineKeyboardButton("🎭 Dos bandas (+10)", callback_data="sec_dosbandas"),
+            InlineKeyboardButton("⚖️ ¿Pareja o tentación?", callback_data="sec_dilema"),
+        ],
+        [
+            InlineKeyboardButton("💋 Reto con Tentación (+10)", callback_data="sec_reto"),
+            InlineKeyboardButton("🏆 Ranking Puntos", callback_data="menu_ranking"),
+        ],
+        [InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")],
+    ])
+
+
+# --- PRUEBAS PRINCIPALES (PROGRAMADAS L-X-V 11:00 Y MANUALES - SOLO ADMINS) ---
+def construir_mensaje_prueba_principal(datos: dict, origen: str = "manual"):
+    candidatas = [p for p in PRUEBAS_PRINCIPALES if p[0] != datos.get("ultima_prueba_titulo")]
+    titulo, descripcion = random.choice(candidatas or PRUEBAS_PRINCIPALES)
+    datos["ultima_prueba_titulo"] = titulo
+    datos["prueba_principal_activa"] = {
+        "titulo": titulo,
+        "inicio": ahora_es().strftime("%d/%m %H:%M"),
     }
     guardar_datos(datos)
 
-    botones = [[InlineKeyboardButton(f"👤 {op['nombre']}", callback_data=f"qdq_{op['id']}")] for op in opciones]
-    await bot.send_message(
-        chat_id=chat_id,
-        text=(
-            "🎲 <b>JUEGO DE VEX: ¿QUIÉN DIJO QUÉ?</b>\n\n"
-            f"💬 <i>\"{html.escape(elegida['texto'])}\"</i>\n\n"
-            "👇 ¿Quién soltó esta perla en El Refugio?"
-        ),
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(botones),
+    cabecera = (
+        "⏰ <b>PRUEBA PRINCIPAL SEMANAL DE LA ISLA</b>"
+        if origen == "auto"
+        else "🔥 <b>PRUEBA PRINCIPAL DE LA ISLA</b>"
     )
-    return True
-
-
-# --- PANEL /CONFIG CON BOTONES PARA ÁNGEL ---
-def texto_panel_config(datos: dict) -> str:
-    pers = PERSONALIDADES[datos.get("personalidad", "adaptativo")]["etiqueta"]
-    frec = FRECUENCIAS[datos.get("frecuencia", "normal")]["etiqueta"]
-    sup = "✅ Activada" if datos.get("supervision", True) else "❌ Desactivada"
-    foto = "✅ Activadas" if datos.get("bromas_foto", True) else "❌ Desactivadas"
-    fant = "✅ Activada" if datos.get("patrulla_fantasmas", True) else "❌ Desactivada"
-    reg_foto = "🖼️ Con foto guardada" if datos.get("reglas_foto_id") else "📝 Solo texto"
-    grupo_ok = "✅ Vinculado" if datos.get("grupo_id") else "⚠️ Escribe /start en el grupo primero"
-
-    alter = datos.get("alter_ego")
-    id_actual = f"🎭 {html.escape(alter['nombre'])} (suplantando)" if (alter and alter.get("nombre")) else "🤖 VEX (original)"
-
-    return (
-        "⚙️ <b>PANEL DE CONTROL DE VEX — EL REFUGIO</b>\n\n"
-        f"👑 <b>Propietario:</b> {html.escape(datos.get('owner_name', 'Ángel'))}\n"
-        f"🏠 <b>Estado del grupo:</b> {grupo_ok}\n"
-        f"🪪 <b>Identidad activa:</b> {id_actual}\n"
-        f"🎭 <b>Personalidad IA:</b> {pers}\n"
-        f"🗣️ <b>Participación en chat:</b> {frec}\n"
-        f"🛡️ <b>Supervisión enlaces/spam:</b> {sup}\n"
-        f"📸 <b>Bromas con fotos auto:</b> {foto}\n"
-        f"👻 <b>Patrulla fantasmas/sin foto:</b> {fant}\n"
-        f"📜 <b>Formato de reglas:</b> {reg_foto}\n\n"
-        "<i>Pulsa cualquier botón para cambiar la configuración al instante:</i>"
+    texto = (
+        f"{cabecera}\n\n"
+        f"<b>{html.escape(titulo)}</b>\n\n"
+        f"{html.escape(descripcion)}\n\n"
+        f"🏆 <b>Recompensa:</b> <code>+{PUNTOS_PRINCIPAL} puntos</code> para las parejas que superen la prueba.\n"
+        f"<i>Participad en el chat y Sandra sumará los puntos a quienes lo hagan bien.</i>"
     )
-
-
-def teclado_panel_config(datos: dict) -> InlineKeyboardMarkup:
-    pers_lbl = PERSONALIDADES[datos.get("personalidad", "adaptativo")]["etiqueta"]
-    frec_lbl = FRECUENCIAS[datos.get("frecuencia", "normal")]["etiqueta"]
-    sup_lbl = "🛡️ Supervisión: ON" if datos.get("supervision", True) else "🛡️ Supervisión: OFF"
-    foto_lbl = "📸 Fotos auto: ON" if datos.get("bromas_foto", True) else "📸 Fotos auto: OFF"
-    fant_lbl = "👻 Patrulla auto: ON" if datos.get("patrulla_fantasmas", True) else "👻 Patrulla auto: OFF"
-
-    filas = [
-        [InlineKeyboardButton(f"🎭 {pers_lbl}", callback_data="cfg_pers")],
-        [InlineKeyboardButton(f"🗣️ {frec_lbl}", callback_data="cfg_frec")],
-    ]
-    if datos.get("alter_ego"):
-        filas.append([InlineKeyboardButton("🔄 Volver a ser VEX", callback_data="cfg_reset_id")])
-
-    filas.extend([
-        [
-            InlineKeyboardButton(sup_lbl, callback_data="cfg_sup"),
-            InlineKeyboardButton(foto_lbl, callback_data="cfg_foto"),
-        ],
-        [
-            InlineKeyboardButton(fant_lbl, callback_data="cfg_fant"),
-            InlineKeyboardButton("👻 Cazar fantasma ya", callback_data="act_fantasma"),
-        ],
-        [
-            InlineKeyboardButton("🖼️ Lanzar broma foto", callback_data="act_broma"),
-            InlineKeyboardButton("🎲 Lanzar juego", callback_data="act_juego"),
-        ],
-        [
-            InlineKeyboardButton("👋 Bienvenida", callback_data="cfg_bienvenida"),
-            InlineKeyboardButton("🚪 Despedida", callback_data="cfg_despedida"),
-        ],
-        [
-            InlineKeyboardButton("📜 Reglas (Foto/Texto)", callback_data="cfg_reglas"),
-            InlineKeyboardButton("👑 Admins", callback_data="cfg_admins"),
-        ],
+    teclado = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🏆 Dar +{PUNTOS_PRINCIPAL} pts (Admin)", callback_data=f"darpuntos_{PUNTOS_PRINCIPAL}")],
+        [InlineKeyboardButton("🛑 Finalizar Prueba (Admin)", callback_data="fin_principal")],
+        [InlineKeyboardButton("📊 Ver Ranking", callback_data="menu_ranking")],
     ])
-    return InlineKeyboardMarkup(filas)
+    return texto, teclado
 
 
-async def borrar_despues(msg, segundos: int = 18):
-    await asyncio.sleep(segundos)
-    try:
-        await msg.delete()
-    except Exception:
-        pass
-
-
-# --- COMANDOS ---
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    user = update.effective_user
-    datos = cargar_datos()
-    registrar_miembro(user, datos)
-
-    if chat.type in ("group", "supergroup"):
-        datos["grupo_id"] = chat.id
-        await verificar_propietario(context, datos, user, chat)
-        guardar_datos(datos)
-        saludo = await consultar_ia(
-            datos,
-            "Preséntate brevemente en el grupo El Refugio como VEX, su nueva IA vigilante y compañera.",
-            incluir_historial=False,
-        )
-        await update.effective_message.reply_html(f"🤖 <b>VEX conectado.</b>\n\n{html.escape(saludo)}")
-    else:
-        es_adm = await es_autorizado(context, datos, user)
-        if es_adm:
-            if datos.get("owner_id") is None:
-                datos["owner_id"] = user.id
-                datos["owner_name"] = user.first_name or "Ángel"
-            guardar_datos(datos)
-            if context.args and context.args[0] == "config":
-                await update.effective_message.reply_html(
-                    texto_panel_config(datos),
-                    reply_markup=teclado_panel_config(datos),
-                )
-                return
-            await update.effective_message.reply_html(
-                "👋 ¡Buenas! Estás en el chat privado de <b>VEX</b>.\n\n"
-                "• Usa /config para abrir el panel de control de <b>El Refugio</b> (incluye subir la foto de las reglas).\n"
-                "• O escríbeme cualquier secreto para enviarlo como <b>confesión anónima</b> al grupo."
-            )
-        else:
-            guardar_datos(datos)
-            await update.effective_message.reply_html(
-                "🤫 <b>Buzón Anónimo de VEX (El Refugio)</b>\n\n"
-                "Escríbeme aquí cualquier confesión, secreto o salseo y lo publicaré de forma <b>100% anónima</b> en el grupo."
-            )
-
-
-async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    user = update.effective_user
-    mensaje = update.effective_message
-    datos = cargar_datos()
-    registrar_miembro(user, datos)
-
-    if chat.type in ("group", "supergroup"):
-        datos["grupo_id"] = chat.id
+async def bucle_pruebas_automaticas(bot):
+    """Comprueba cada 30s si es Lunes (0), Miércoles (2) o Viernes (4) a las 11:00 en España."""
+    while True:
         try:
-            await mensaje.delete()
+            await asyncio.sleep(30)
+            ahora = ahora_es()
+            if ahora.weekday() in (0, 2, 4) and ahora.hour == 11 and ahora.minute in (0, 1):
+                datos = cargar_datos()
+                hoy_str = ahora.strftime("%Y-%m-%d")
+                grupo_id = datos.get("grupo_principal_id")
+                if datos.get("auto_pruebas", True) and grupo_id and datos.get("ultima_prueba_auto") != hoy_str:
+                    datos["ultima_prueba_auto"] = hoy_str
+                    texto, teclado = construir_mensaje_prueba_principal(datos, origen="auto")
+                    await bot.send_message(
+                        chat_id=grupo_id,
+                        text=texto,
+                        parse_mode="HTML",
+                        reply_markup=teclado,
+                    )
         except Exception:
             pass
 
-    if not await es_autorizado(context, datos, user, chat):
+
+async def post_init_app(app):
+    asyncio.create_task(bucle_pruebas_automaticas(app.bot))
+
+
+async def cmd_pruebaprincipal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mensaje = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    datos = cargar_datos()
+    if user:
+        registrar_miembro(user, datos)
+
+    if not await es_autorizada_grupo(context, datos, user, chat=chat, message=mensaje):
+        await mensaje.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden iniciar los juegos principales.")
         return
 
+    if chat and chat.type in ("group", "supergroup"):
+        datos["grupo_principal_id"] = chat.id
+
+    datos["auto_pruebas"] = True
+    texto, teclado = construir_mensaje_prueba_principal(datos, origen="manual")
+    await mensaje.reply_html(
+        f"✅ <i>Pruebas automáticas (Lunes, Miércoles y Viernes a las 11:00) activadas.</i>\n\n{texto}",
+        reply_markup=teclado,
+    )
+
+async def cmd_finpruebaprincipal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mensaje = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    datos = cargar_datos()
+
+    if not await es_autorizada_grupo(context, datos, user, chat=chat, message=mensaje):
+        await mensaje.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden detener los juegos principales.")
+        return
+
+    activa = datos.get("prueba_principal_activa")
+    datos["prueba_principal_activa"] = None
+    datos["auto_pruebas"] = False
     guardar_datos(datos)
 
-    if chat.type in ("group", "supergroup"):
-        bot_user = (await context.bot.get_me()).username
-        if user.id != ANONYMOUS_ADMIN_ID:
-            try:
-                await context.bot.send_message(
-                    chat_id=user.id,
-                    text=texto_panel_config(datos),
-                    parse_mode="HTML",
-                    reply_markup=teclado_panel_config(datos),
-                )
-                return
-            except Exception:
-                pass
-
-        aviso = await chat.send_message(
-            "⚙️ Pulsa abajo para abrir el panel <b>/config</b> de VEX en tu chat privado:",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("💬 Abrir panel /config", url=f"https://t.me/{bot_user}?start=config")]
-            ]),
+    if activa:
+        await mensaje.reply_html(
+            f"🛑 <b>Prueba Principal finalizada:</b> {html.escape(activa['titulo'])}\n"
+            "⏸️ Las pruebas automáticas (L-X-V 11:00) han quedado pausadas. Usa /pruebaprincipal cuando quieras volver a activarlas."
         )
-        asyncio.create_task(borrar_despues(aviso, 20))
-        return
+    else:
+        await mensaje.reply_html(
+            "⏸️ <b>Pruebas Principales automáticas pausadas.</b>\n"
+            "Usa /pruebaprincipal cuando quieras reactivarlas y lanzar una nueva prueba."
+        )
 
-    await mensaje.reply_html(texto_panel_config(datos), reply_markup=teclado_panel_config(datos))
+
+# --- COMANDOS PÚBLICOS (USUARIOS, PROPIETARIA Y ADMINS) ---
+async def cmd_ranking(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    user = update.effective_user
+    if user:
+        registrar_miembro(user, datos)
+        guardar_datos(datos)
+    await update.effective_message.reply_html(
+        texto_ranking(datos),
+        reply_markup=teclado_ranking(datos, user.id if user else 0),
+    )
+
+
+async def cmd_comandos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_html(texto_comandos())
 
 
 async def cmd_reglas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
-    foto_id = datos.get("reglas_foto_id")
-    if foto_id:
-        await update.effective_message.reply_photo(
-            photo=foto_id,
-            caption="📜 <b>NORMAS DE EL REFUGIO</b>",
-            parse_mode="HTML",
-        )
-    else:
-        await update.effective_message.reply_html(datos["texto_reglas"])
+    await update.effective_message.reply_html(datos["texto_reglas"])
 
 
-async def cmd_fantasmas(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
+async def cmd_pareja(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
-    grupo_id = chat.id if chat.type in ("group", "supergroup") else datos.get("grupo_id")
-    if not grupo_id:
-        await update.effective_message.reply_text("Primero escribe /start dentro del grupo El Refugio.")
-        return
-    await context.bot.send_chat_action(chat_id=grupo_id, action="typing")
-    ok = await patrullar_fantasmas_y_sin_foto(context.bot, datos, grupo_id, manual=True)
-    if not ok:
-        await update.effective_message.reply_text("Aún necesito registrar un par de miembros en el grupo para cazar fantasmas.")
-
-
-async def cmd_ranking(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    datos = cargar_datos()
-    miembros = list(datos.get("miembros", {}).values())
-    if not miembros:
-        await update.effective_message.reply_text("Todavía no tengo suficientes datos de actividad en El Refugio.")
-        return
-
-    ordenados = sorted(miembros, key=lambda m: m.get("mensajes", 0), reverse=True)
-    top = ordenados[:5]
-    muebles = [m for m in reversed(ordenados) if m not in top][:3]
-
-    lineas = ["📊 <b>TERMÓMETRO DE EL REFUGIO</b>\n", "🔥 <b>Los que sostienen el chat:</b>"]
-    medallas = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
-    for i, m in enumerate(top):
-        lineas.append(f"{medallas[i]} {html.escape(m['etiqueta'])} — <b>{m.get('mensajes', 0)}</b> msgs")
-
-    if muebles:
-        lineas.append("\n🛋️ <b>Muebles oficiales (modo lectura):</b>")
-        for m in muebles:
-            lineas.append(f"👻 {html.escape(m['etiqueta'])} — <b>{m.get('mensajes', 0)}</b> msgs")
-
-    await update.effective_message.reply_html("\n".join(lineas))
-
-
-async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    datos = cargar_datos()
-    historial = datos.get("historial_chat", [])
-    if len(historial) < 3:
-        await update.effective_message.reply_text("Aún ha habido muy poco movimiento para hacer un resumen.")
-        return
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    resumen = await consultar_ia(
-        datos,
-        "Haz un resumen rápido y entretenido en 3 o 4 puntos cortos de lo que se ha hablado en los últimos mensajes del grupo para poner al día a alguien que acaba de entrar.",
-        incluir_historial=True,
-        max_tokens=300,
-    )
-    await update.effective_message.reply_html(f"📰 <b>RESUMEN DEL SALSEO EN EL REFUGIO</b>\n\n{html.escape(resumen)}")
-
-
-async def cmd_roast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    mensaje = update.effective_message
-    datos = cargar_datos()
-    objetivo_nombre = None
-    objetivo_id = None
-
-    if mensaje.reply_to_message and mensaje.reply_to_message.from_user and not mensaje.reply_to_message.from_user.is_bot:
-        u = mensaje.reply_to_message.from_user
-        objetivo_nombre = nombre_bonito(u)
-        objetivo_id = u.id
-    elif context.args:
-        objetivo_nombre = " ".join(context.args)
-    else:
-        miembros = list(datos.get("miembros", {}).values())
-        if miembros:
-            elegido = random.choice(miembros)
-            objetivo_nombre = elegido["etiqueta"]
-            objetivo_id = elegido["id"]
-
-    if not objetivo_nombre:
-        await mensaje.reply_text("Responde a un mensaje de alguien con /roast o pon /roast @usuario.")
-        return
-
-    extra_foto = ""
-    if objetivo_id and not await tiene_foto_perfil(context.bot, objetivo_id):
-        extra_foto = " Además, no tiene foto de perfil puesta en Telegram."
-
-    frases_usuario = [
-        f["texto"] for f in datos.get("frases_miticas", [])
-        if (objetivo_id and f.get("autor_id") == objetivo_id) or f.get("autor", "").lower() == objetivo_nombre.lower()
-    ][-5:]
-    extra_frases = f" Algunas cosas que ha dicho últimamente: {frases_usuario}" if frases_usuario else ""
-
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    analisis = await consultar_ia(
-        datos,
-        f"Hazle un análisis personal / roast a medida a {objetivo_nombre} acorde a tu personalidad actual.{extra_foto}{extra_frases}",
-        incluir_historial=True,
-    )
-    await mensaje.reply_html(f"🔥 <b>EXPEDIENTE VEX: {html.escape(objetivo_nombre)}</b>\n\n{html.escape(analisis)}")
-
-
-async def cmd_poligrafo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    mensaje = update.effective_message
-    datos = cargar_datos()
-    frase = None
-    autor = "Alguien"
-
-    if mensaje.reply_to_message and (mensaje.reply_to_message.text or mensaje.reply_to_message.caption):
-        frase = mensaje.reply_to_message.text or mensaje.reply_to_message.caption
-        autor = nombre_bonito(mensaje.reply_to_message.from_user)
-    elif context.args:
-        frase = " ".join(context.args)
-        autor = nombre_bonito(update.effective_user)
-
-    if not frase:
-        await mensaje.reply_text("Responde a un mensaje sospechoso con /poligrafo para pasarle el detector de mentiras.")
-        return
-
-    porcentaje = random.choice([0, 3, 12, 27, 45, 51, 78, 94, 100])
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    veredicto = await consultar_ia(
-        datos,
-        f"Pasas el polígrafo a esta frase de {autor}: '{frase}'. El resultado de veracidad ha salido {porcentaje}%. "
-        "Dicta sentencia breve y graciosa explicando por qué es verdad o mentira.",
-        incluir_historial=True,
-    )
-    await mensaje.reply_html(
-        f"📟 <b>POLÍGRAFO DE VEX</b>\n"
-        f"👤 <b>Sujeto:</b> {html.escape(autor)}\n"
-        f"📊 <b>Índice de verdad:</b> <b>{porcentaje}%</b>\n\n"
-        f"{html.escape(veredicto)}"
-    )
-
-
-async def cmd_oraculo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    mensaje = update.effective_message
-    datos = cargar_datos()
-    pregunta = " ".join(context.args) if context.args else ""
-    if not pregunta and mensaje.reply_to_message and mensaje.reply_to_message.text:
-        pregunta = mensaje.reply_to_message.text
-
-    if not pregunta:
-        await mensaje.reply_text("Hazme una pregunta después del comando, por ejemplo: /oraculo ¿salgo hoy de fiesta?")
-        return
-
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    respuesta = await consultar_ia(
-        datos,
-        f"{nombre_bonito(update.effective_user)} consulta tu oráculo con esta pregunta: '{pregunta}'. "
-        "Dale una predicción o consejo directo y memorable según tu personalidad.",
-        incluir_historial=False,
-    )
-    await mensaje.reply_html(f"🔮 <b>ORÁCULO DE VEX</b>\n\n{html.escape(respuesta)}")
-
-
-async def cmd_ruleta(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    if chat.type not in ("group", "supergroup"):
-        await update.effective_message.reply_text("La ruleta rusa solo funciona dentro del grupo El Refugio.")
-        return
     await update.effective_message.reply_html(
-        "🔫 <b>RULETA RUSA DE EL REFUGIO</b>\n\n"
-        "1 bala en el tambor de 6. Si te toca, VEX te deja <b>mudo 2 minutos</b> para que reflexiones sobre tu vida.\n\n"
-        "<i>¿Quién tiene valor para apretar el gatillo?</i>",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("💥 Apretar el gatillo", callback_data="ruleta_disparar")]
-        ]),
+        texto_parejas(datos),
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏆 Ver Ranking", callback_data="menu_ranking")]]),
     )
 
 
-async def cmd_broma(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    user = update.effective_user
+async def cmd_tentacion(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
-    if not await es_autorizado(context, datos, user, chat):
-        return
-    grupo_id = chat.id if chat.type in ("group", "supergroup") else datos.get("grupo_id")
-    if not grupo_id:
-        await update.effective_message.reply_text("Primero escribe /start dentro del grupo El Refugio.")
-        return
-    ok = await enviar_broma_foto_grupo(context.bot, datos, grupo_id)
-    if not ok:
-        await update.effective_message.reply_text("Aún necesito que hablen un par de miembros en el grupo para tener fotos.")
+    await update.effective_message.reply_html(texto_tentaciones(datos))
 
 
-async def cmd_juego(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    user = update.effective_user
+# --- COMANDOS RESTRINGIDOS (SOLO PROPIETARIA DEL GRUPO Y ADMINISTRADORAS) ---
+async def cmd_hoguera(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
-    if not await es_autorizado(context, datos, user, chat):
+    if not await es_autorizada_grupo(context, datos, update.effective_user, chat=update.effective_chat, message=update.effective_message):
+        await update.effective_message.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden abrir las hogueras.")
         return
-    grupo_id = chat.id if chat.type in ("group", "supergroup") else datos.get("grupo_id")
-    if not grupo_id:
-        await update.effective_message.reply_text("Primero escribe /start dentro del grupo El Refugio.")
-        return
-    ok = await lanzar_juego_quien_dijo(context.bot, datos, grupo_id)
-    if not ok:
-        await update.effective_message.reply_text("Aún no tengo suficientes frases guardadas del grupo para jugar. ¡Dejad que charlen un rato!")
+
+    await update.effective_message.reply_html(
+        "🔥 <b>Hogueras de La Isla</b>\n\nSelecciona qué hoguera quieres abrir:",
+        reply_markup=teclado_hogueras(),
+    )
 
 
-# --- BIENVENIDA Y DESPEDIDA ---
-async def on_nuevo_miembro(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    mensaje = update.effective_message
-    if not mensaje or not mensaje.new_chat_members:
-        return
+async def cmd_imagenes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     datos = cargar_datos()
-    datos["grupo_id"] = chat.id
+    if update.effective_user:
+        registrar_miembro(update.effective_user, datos)
 
-    for nuevo in mensaje.new_chat_members:
-        if nuevo.is_bot:
-            continue
-        registrar_miembro(nuevo, datos)
-        mencion = nuevo.mention_html()
-        base = datos["texto_bienvenida"].replace("{usuario}", mencion)
-        sin_foto = not await tiene_foto_perfil(context.bot, nuevo.id)
-        aviso_foto = (
-            " Además, fíjate que ha entrado SIN foto de perfil (va de incógnito); coméntaselo con gracia."
-            if sin_foto
-            else ""
-        )
-        comentario_ia = await consultar_ia(
-            datos,
-            f"Acaba de entrar al grupo una persona nueva llamada {nuevo.first_name}. Añade una frase corta de bienvenida según tu personalidad.{aviso_foto}",
-            incluir_historial=False,
-        )
-        await mensaje.reply_html(f"{base}\n\n🤖 <i>{html.escape(comentario_ia)}</i>")
+    if not await es_autorizada_grupo(context, datos, update.effective_user, chat=update.effective_chat, message=update.effective_message):
+        await update.effective_message.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden sacar imágenes.")
+        return
 
     guardar_datos(datos)
-
-
-async def on_salida_miembro(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    mensaje = update.effective_message
-    if not mensaje or not mensaje.left_chat_member or mensaje.left_chat_member.is_bot:
+    concursantes = obtener_concursantes(datos)
+    if not concursantes:
+        await update.effective_message.reply_text("Aún no hay concursantes. Crea primero una pareja con /crearpareja.")
         return
-    datos = cargar_datos()
-    saliente = mensaje.left_chat_member
-    nombre = html.escape(saliente.first_name or "Alguien")
-    base = datos["texto_despedida"].replace("{usuario}", f"<b>{nombre}</b>")
-    comentario_ia = await consultar_ia(
-        datos,
-        f"{saliente.first_name} acaba de salirse del grupo. Suelta un comentario corto de despedida acorde a tu personalidad.",
-        incluir_historial=False,
+
+    await update.effective_message.reply_html(
+        "📱 <b>Imágenes para... :</b>\n\nPulsa sobre el concursante para ver todo lo que ha hecho hasta ahora:",
+        reply_markup=teclado_imagenes(datos),
     )
-    await mensaje.reply_html(f"{base}\n\n🤖 <i>{html.escape(comentario_ia)}</i>")
 
 
-# --- RECEPCIÓN DE FOTOS ---
-async def procesar_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_pruebas(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    if not await es_autorizada_grupo(context, datos, update.effective_user, chat=update.effective_chat, message=update.effective_message):
+        await update.effective_message.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden gestionar las pruebas.")
+        return
+
+    await update.effective_message.reply_html(
+        "🎯 <b>Pruebas y Juegos de La Isla</b>\n\n"
+        f"• <b>Prueba Principal:</b> <code>+{PUNTOS_PRINCIPAL} pts</code> (Auto Lunes, Miércoles y Viernes a las 11:00)\n"
+        f"• <b>Pruebas Rápidas y Tentaciones:</b> <code>+{PUNTOS_SECUNDARIA} pts</code>\n\n"
+        "Elige qué prueba quieres lanzar:",
+        reply_markup=teclado_menu_pruebas(datos),
+    )
+
+
+async def cmd_cita(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    if update.effective_user:
+        registrar_miembro(update.effective_user, datos)
+
+    if not await es_autorizada_grupo(context, datos, update.effective_user, chat=update.effective_chat, message=update.effective_message):
+        await update.effective_message.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden iniciar citas.")
+        return
+
+    guardar_datos(datos)
+    concursantes = obtener_concursantes(datos)
+    if not concursantes or not datos["tentaciones"]:
+        await update.effective_message.reply_text(
+            "Para abrir una cita necesitas tener al menos una pareja (/crearpareja) y una tentación (/creartentacion)."
+        )
+        return
+
+    botones = []
+    for idx, nombre in enumerate(concursantes):
+        botones.append([InlineKeyboardButton(f"👤 {nombre}", callback_data=f"cita1_{idx}")])
+    botones.append([InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")])
+
+    await update.effective_message.reply_html(
+        "💘 <b>Cita Privada en La Isla</b>\n\nPaso 1: Elige el concursante que va a tener la cita:",
+        reply_markup=InlineKeyboardMarkup(botones),
+    )
+
+
+async def cerrar_sala_activa(bot, datos: dict, motivo: str = ""):
+    sala = datos.get("sala_privada")
+    if not sala:
+        return None
+
+    resumen = (
+        f"🔚 <b>{html.escape(sala['tipo'])} finalizada</b>{motivo}\n"
+        f"Participantes: <b>{html.escape(sala['p1_nombre'])}</b> y <b>{html.escape(sala['p2_nombre'])}</b>\n"
+        f"Mensajes registrados: <b>{len(sala['mensajes'])}</b>\n\n"
+        "<i>Sandra ha guardado todo lo ocurrido para las próximas imágenes y hogueras.</i>"
+    )
+    datos["sala_privada"] = None
+    guardar_datos(datos)
+
+    for uid in {sala.get("p1_id"), sala.get("p2_id"), datos.get("owner_id")}:
+        if uid:
+            try:
+                await bot.send_message(chat_id=uid, text=resumen, parse_mode="HTML")
+            except Exception:
+                pass
+    return resumen
+
+
+async def temporizador_cita(bot, cita_id: str, minutos: int, grupo_chat_id: int):
+    await asyncio.sleep(minutos * 60)
+    datos = cargar_datos()
+    sala = datos.get("sala_privada")
+    if sala and sala.get("cita_id") == cita_id:
+        resumen = await cerrar_sala_activa(bot, datos, f" (tiempo cumplido: {minutos} min)")
+        if resumen and grupo_chat_id:
+            try:
+                await bot.send_message(chat_id=grupo_chat_id, text=resumen, parse_mode="HTML")
+            except Exception:
+                pass
+
+
+async def cmd_fincita(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    if not await es_autorizada_grupo(context, datos, update.effective_user, chat=update.effective_chat, message=update.effective_message):
+        await update.effective_message.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden usar /fincita.")
+        return
+
+    sala = datos.get("sala_privada")
+    if not sala:
+        await update.effective_message.reply_text("No hay ninguna cita o sala privada activa ahora mismo.")
+        return
+
+    resumen = await cerrar_sala_activa(context.bot, datos, " (cerrada por la administración)")
+    if resumen:
+        await update.effective_message.reply_html(resumen)
+
+
+async def cmd_salaprivada(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    datos = cargar_datos()
+    chat = update.effective_chat
+    if not await es_autorizada_grupo(context, datos, update.effective_user, chat=chat, message=update.effective_message):
+        await update.effective_message.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden vincular un grupo privado.")
+        return
+    if chat.type not in ("group", "supergroup"):
+        await update.effective_message.reply_text("Usa este comando dentro del grupo privado que quieras usar para las citas.")
+        return
+
+    datos["grupo_privado_id"] = chat.id
+    guardar_datos(datos)
+    await update.effective_message.reply_text(
+        "✅ Este grupo privado queda vinculado como Sala Privada de Sandra para citas y hogueras de confrontación."
+    )
+
+
+# --- CREAR PAREJA ---
+def procesar_pareja(texto, datos):
+    partes = re.split(r"\s+y\s+|\s*[-,/]\s*", texto.strip(), maxsplit=1, flags=re.IGNORECASE)
+    if len(partes) != 2 or not partes[0].strip() or not partes[1].strip():
+        return None
+    p1 = partes[0].strip()
+    p2 = partes[1].strip()
+    datos["parejas"].append({"p1": p1, "p2": p2, "estado": "💚 Van bien", "puntos": 0})
+    registrar_evento_concursante(p1, f"Entró a La Isla en pareja con {p2}.", datos)
+    registrar_evento_concursante(p2, f"Entró a La Isla en pareja con {p1}.", datos)
+    guardar_datos(datos)
+    return p1, p2
+
+
+async def cmd_crearpareja(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mensaje = update.effective_message
     user = update.effective_user
-    chat = update.effective_chat
-    if not mensaje or not mensaje.photo or not user:
+    datos = cargar_datos()
+    if user:
+        registrar_miembro(user, datos)
+
+    if not await es_autorizada_grupo(context, datos, user, chat=update.effective_chat, message=mensaje):
+        await mensaje.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden crear parejas.")
         return
 
-    datos = cargar_datos()
-    registrar_miembro(user, datos, sumar_msg=(chat.type in ("group", "supergroup")))
-
-    if chat.type == "private" and context.user_data.get("editando") == "reglas_foto":
-        if not await es_autorizado(context, datos, user):
+    guardar_datos(datos)
+    argumento = " ".join(context.args).strip()
+    if argumento:
+        resultado = procesar_pareja(argumento, datos)
+        if not resultado:
+            await mensaje.reply_html("Formato no válido. Escríbelo así:\n<code>/crearpareja @Ana y @Juan</code>")
             return
-        context.user_data["editando"] = None
-        foto_obj = mensaje.photo[-1]
-        datos["reglas_foto_id"] = foto_obj.file_id
+        p1, p2 = resultado
+        await mensaje.reply_html(
+            f"💑 <b>¡Nueva pareja en La Isla!</b>\n"
+            f"<b>{html.escape(p1)}</b> y <b>{html.escape(p2)}</b> entran juntos a poner a prueba su amor.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💑 Ver parejas", callback_data="menu_parejas")]]),
+        )
+    else:
+        context.user_data["esperando_pareja"] = True
+        await mensaje.reply_html(
+            "💑 Escribe ahora los @usuarios o nombres de la pareja separados por <b>y</b>:\n"
+            "<i>Ejemplo: @Ana y @Juan</i>"
+        )
 
-        aviso_proc = await mensaje.reply_text("👁️ Leyendo las normas de la imagen para memorizarlas...")
-        try:
-            tg_file = await context.bot.get_file(foto_obj.file_id)
-            bio = io.BytesIO()
-            await tg_file.download_to_memory(bio)
-            texto_extraido = await consultar_ia(
-                datos,
-                "Transcribe de forma clara y ordenada todas las reglas o normas que aparecen escritas en esta imagen. Devuelve solo el texto de las normas.",
-                incluir_historial=False,
-                imagen_bytes=bio.getvalue(),
-                max_tokens=450,
-                usar_personalidad=False,
-            )
-            if texto_extraido:
-                datos["texto_reglas"] = texto_extraido
-        except Exception as e:
-            logger.error("Error leyendo texto de foto de reglas: %s", e)
 
-        guardar_datos(datos)
+# --- CREAR TENTACIÓN ---
+async def cmd_creartentacion(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mensaje = update.effective_message
+    user = update.effective_user
+    datos = cargar_datos()
+    if user:
+        registrar_miembro(user, datos)
+
+    if not await es_autorizada_grupo(context, datos, user, chat=update.effective_chat, message=mensaje):
+        await mensaje.reply_text("⛔ Solo la propietaria del grupo o las administradoras pueden asignar tentaciones.")
+        return
+
+    guardar_datos(datos)
+    concursantes = obtener_concursantes(datos)
+    if not concursantes:
+        await mensaje.reply_text("Primero tiene que haber alguna pareja creada con /crearpareja.")
+        return
+
+    tentador = " ".join(context.args).strip()
+    if not tentador:
+        context.user_data["esperando_tentador"] = True
+        await mensaje.reply_html(
+            "🍎 Escribe primero el <b>@usuario o nombre de la tentación</b> (ej: <code>@Carlos</code>):"
+        )
+        return
+
+    context.user_data["tentador_actual"] = tentador
+    botones = []
+    fila = []
+    for idx, nombre in enumerate(concursantes):
+        fila.append(InlineKeyboardButton(f"💘 {nombre}", callback_data=f"tent_{idx}"))
+        if len(fila) == 2:
+            botones.append(fila)
+            fila = []
+    if fila:
+        botones.append(fila)
+
+    await mensaje.reply_html(
+        f"🍎 Elige a qué concursante va a tentar <b>{html.escape(tentador)}</b>:",
+        reply_markup=InlineKeyboardMarkup(botones),
+    )
+
+
+# --- AÑADIR ADMIN ---
+async def cmd_addadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    mensaje = update.effective_message
+    user = update.effective_user
+    datos = cargar_datos()
+    if user:
+        registrar_miembro(user, datos)
+
+    if not await es_propietaria_grupo(context, datos, user, chat=update.effective_chat, message=mensaje):
+        await mensaje.reply_html(
+            "⛔ Solo la <b>propietaria del grupo</b> puede añadir administradoras en Sandra."
+        )
+        return
+
+    nuevo_id = None
+    nuevo_nombre = ""
+
+    if mensaje.reply_to_message and mensaje.reply_to_message.from_user:
+        objetivo = mensaje.reply_to_message.from_user
+        registrar_miembro(objetivo, datos)
+        nuevo_id = objetivo.id
+        nuevo_nombre = nombre_usuario(objetivo)
+    elif context.args:
+        arg = context.args[0].strip()
+        if arg.isdigit():
+            nuevo_id = int(arg)
+            nuevo_nombre = str(nuevo_id)
+        else:
+            nuevo_id = buscar_id_por_nombre(arg, datos)
+            nuevo_nombre = arg
+
+    if not nuevo_id:
+        await mensaje.reply_html(
+            "Para añadir una admin, <b>responde a un mensaje suyo</b> con <code>/addadmin</code> "
+            "o selecciónala desde <b>⚙️ Configuración -> 👑 Gestionar Admins</b>."
+        )
+        return
+
+    if nuevo_id not in datos["admins"]:
+        datos["admins"].append(nuevo_id)
+    guardar_datos(datos)
+    await mensaje.reply_html(f"✅ <b>{html.escape(nuevo_nombre)}</b> ahora es administradora de Sandra.")
+
+
+# --- ABRIR SALA PRIVADA ---
+async def iniciar_sala_privada(query, context, datos, tipo: str, p1_nombre: str, p2_nombre: str, minutos: int = 0):
+    p1_id = buscar_id_por_nombre(p1_nombre, datos)
+    p2_id = buscar_id_por_nombre(p2_nombre, datos)
+    owner_id = datos.get("owner_id")
+    cita_id = str(ahora_es().timestamp())
+    grupo_chat_id = query.message.chat_id if query.message else None
+
+    datos["sala_privada"] = {
+        "cita_id": cita_id,
+        "tipo": tipo,
+        "p1_id": p1_id,
+        "p1_nombre": p1_nombre,
+        "p2_id": p2_id,
+        "p2_nombre": p2_nombre,
+        "grupo_chat_id": grupo_chat_id,
+        "minutos": minutos,
+        "mensajes": [],
+    }
+
+    txt_duracion = f"{minutos} minutos" if minutos > 0 else "sin límite (hasta /fincita)"
+    registrar_evento_concursante(p1_nombre, f"Entró en {tipo} con {p2_nombre} ({txt_duracion}).", datos)
+    registrar_evento_concursante(p2_nombre, f"Entró en {tipo} con {p1_nombre} ({txt_duracion}).", datos)
+    guardar_datos(datos)
+
+    if minutos > 0:
+        asyncio.create_task(temporizador_cita(context.bot, cita_id, minutos, grupo_chat_id))
+
+    bot_username = (await context.bot.get_me()).username
+    enlace_grupo = ""
+    if datos.get("grupo_privado_id"):
         try:
-            await aviso_proc.delete()
+            inv = await context.bot.create_chat_invite_link(datos["grupo_privado_id"], member_limit=3)
+            enlace_grupo = f"\n🔗 <b>Enlace al grupo privado:</b> {inv.invite_link}"
         except Exception:
             pass
 
-        await mensaje.reply_html(
-            "✅ <b>¡Foto de normas guardada!</b>\n\n"
-            "Cuando alguien escriba /reglas en El Refugio enviaré esta imagen tal cual, y además ya me sé las normas para vigilar el chat.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("📢 Publicar ahora en El Refugio", callback_data="pub_reglas")],
-                [InlineKeyboardButton("⚙️ Volver a /config", callback_data="cfg_volver")],
-            ]),
-        )
-        return
+    aviso_grupo = (
+        f"🔐 <b>¡{html.escape(tipo)} abierta!</b>\n\n"
+        f"Participantes: <b>{html.escape(p1_nombre)}</b> y <b>{html.escape(p2_nombre)}</b>\n"
+        f"⏱️ <b>Duración:</b> {txt_duracion}\n"
+        f"👀 Supervisado en directo por <b>Sandra</b> y la <b>Propietaria</b>.\n\n"
+        f"👉 Escribid por privado a @{bot_username}: todo lo que digáis se os pasará entre vosotros y a la propietaria, "
+        f"y quedará guardado en el archivo de La Isla.{enlace_grupo}"
+    )
 
-    if chat.type in ("group", "supergroup"):
-        caption = (mensaje.caption or "").strip()
-        bot_info = await context.bot.get_me()
-        alter_actual = datos.get("alter_ego")
-        patrones = [r"\bvex\b", rf"@{re.escape(bot_info.username)}"]
-        if alter_actual and alter_actual.get("nombre"):
-            patrones.append(rf"\b{re.escape(alter_actual['nombre'])}\b")
-        es_mencion = any(re.search(rf"(?i){p}", caption) for p in patrones)
+    await query.edit_message_text(
+        aviso_grupo,
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("💬 Entrar al privado con Sandra", url=f"https://t.me/{bot_username}")],
+            [InlineKeyboardButton("🔚 Finalizar Cita (/fincita)", callback_data="cerrar_sala")],
+            [InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")],
+        ]),
+    )
 
-        if es_mencion:
-            await context.bot.send_chat_action(chat_id=chat.id, action="typing")
-            tg_file = await context.bot.get_file(mensaje.photo[-1].file_id)
-            bio = io.BytesIO()
-            await tg_file.download_to_memory(bio)
-            autor_lbl = "Ángel" if user.id == ANONYMOUS_ADMIN_ID else nombre_bonito(user)
-            comentario = await consultar_ia(
-                datos,
-                f"{autor_lbl} ha mandado esta foto al grupo diciendo: '{caption}'. Comenta lo que ves en la imagen según tu personalidad.",
-                incluir_historial=False,
-                imagen_bytes=bio.getvalue(),
-            )
-            await mensaje.reply_text(comentario)
+    texto_dm = (
+        f"🔐 <b>Sala Privada abierta: {html.escape(tipo)}</b>\n"
+        f"Están dentro: <b>{html.escape(p1_nombre)}</b>, <b>{html.escape(p2_nombre)}</b>, <b>Sandra</b> y la <b>Propietaria</b>.\n"
+        f"⏱️ <b>Duración:</b> {txt_duracion}\n\n"
+        "Escribe aquí tus mensajes y Sandra los transmitirá en la sala guardando todo lo que pase."
+    )
+    for destino_id in {p1_id, p2_id, owner_id}:
+        if destino_id:
+            try:
+                await context.bot.send_message(chat_id=destino_id, text=texto_dm, parse_mode="HTML")
+            except Exception:
+                pass
 
 
-# --- SUPERVISIÓN, MEMORIA E INTERACCIÓN IA ---
-async def procesar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# --- ESCUCHA ACTIVA DE MENSAJES ---
+async def escuchar_mensajes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mensaje = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
-    if not mensaje or not mensaje.text or not user:
+    if not mensaje or not mensaje.text:
         return
-    if user.is_bot and user.id != ANONYMOUS_ADMIN_ID:
+
+    es_anon_grupo = bool(chat and chat.type in ("group", "supergroup") and mensaje.sender_chat and mensaje.sender_chat.id == chat.id)
+    if not es_anon_grupo and (not user or user.is_bot):
         return
 
     datos = cargar_datos()
-    registrar_miembro(user, datos, sumar_msg=(chat.type in ("group", "supergroup")))
+    if user and not user.is_bot:
+        registrar_miembro(user, datos)
+    await verificar_propietaria_auto(update, context, datos)
 
-    # 1) Edición de textos desde /config en privado
-    editando = context.user_data.get("editando")
-    if editando and chat.type == "private" and await es_autorizado(context, datos, user):
-        context.user_data["editando"] = None
+    editando = context.user_data.get("editando_texto")
+    if editando and await es_autorizada_grupo(context, datos, user, chat=chat, message=mensaje):
+        context.user_data["editando_texto"] = None
         if editando == "bienvenida":
             datos["texto_bienvenida"] = mensaje.text
+            etiqueta = "Bienvenida"
         elif editando == "despedida":
             datos["texto_despedida"] = mensaje.text
-        elif editando == "reglas":
+            etiqueta = "Despedida"
+        else:
             datos["texto_reglas"] = mensaje.text
+            etiqueta = "Reglas"
         guardar_datos(datos)
         await mensaje.reply_html(
-            "✅ Texto actualizado correctamente.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Volver a /config", callback_data="cfg_volver")]]),
+            f"✅ <b>{etiqueta}</b> actualizada correctamente.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")]]),
         )
         return
 
-    # 2) Buzón de confesiones anónimas en chat privado
-    if chat.type == "private":
-        if not datos.get("grupo_id"):
-            await mensaje.reply_text("El grupo El Refugio aún no está vinculado. Escribe /start dentro del grupo primero.")
+    if context.user_data.get("esperando_pareja") and await es_autorizada_grupo(context, datos, user, chat=chat, message=mensaje):
+        context.user_data["esperando_pareja"] = False
+        resultado = procesar_pareja(mensaje.text, datos)
+        if not resultado:
+            await mensaje.reply_html(
+                "No pude separar los dos nombres. Pulsa /crearpareja y escríbelo así: <code>@Ana y @Juan</code>"
+            )
             return
-        context.user_data["confesion_pendiente"] = mensaje.text
+        p1, p2 = resultado
         await mensaje.reply_html(
-            f"🤫 <b>¿Quieres enviar esto de forma anónima a El Refugio?</b>\n\n"
-            f"<i>\"{html.escape(mensaje.text)}\"</i>",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🚀 Sí, publicar anónimo", callback_data="conf_enviar")],
-                [InlineKeyboardButton("❌ Cancelar", callback_data="conf_cancelar")],
-            ]),
+            f"💑 <b>¡Nueva pareja en La Isla!</b>\n"
+            f"<b>{html.escape(p1)}</b> y <b>{html.escape(p2)}</b> entran juntos a poner a prueba su amor.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💑 Ver parejas", callback_data="menu_parejas")]]),
         )
         return
 
-    # 3) En el grupo: vincular y supervisar
-    datos["grupo_id"] = chat.id
-    await verificar_propietario(context, datos, user, chat)
-
-    texto = mensaje.text.strip()
-    autor_lbl = "Ángel" if user.id == ANONYMOUS_ADMIN_ID else nombre_bonito(user)
-
-    if datos.get("supervision", True) and re.search(r"(?i)(https?://|t\.me/|www\.)", texto):
-        if not await es_autorizado(context, datos, user, chat):
-            try:
-                await mensaje.delete()
-                aviso = await consultar_ia(
-                    datos,
-                    f"Acabas de borrar un enlace prohibido que mandó {autor_lbl} en el grupo. Échale la bronca según tu personalidad.",
-                    incluir_historial=False,
-                )
-                await chat.send_message(f"🛡️ {html.escape(autor_lbl)}: {html.escape(aviso)}")
-            except Exception:
-                pass
-            guardar_datos(datos)
-            return
-
-    datos["historial_chat"].append({"autor": autor_lbl, "texto": texto[:200]})
-    datos["historial_chat"] = datos["historial_chat"][-25:]
-
-    if user.id != ANONYMOUS_ADMIN_ID and 18 <= len(texto) <= 160 and not texto.startswith("/"):
-        datos["frases_miticas"].append({"autor_id": user.id, "autor": autor_lbl, "texto": texto})
-        datos["frases_miticas"] = datos["frases_miticas"][-100:]
-
-    guardar_datos(datos)
-
-    # 4) Comprobar si Ángel o un admin le cambia el nombre/identidad
-    if await procesar_cambio_identidad(update, context, datos, user, texto):
+    if context.user_data.get("esperando_tentador") and await es_autorizada_grupo(context, datos, user, chat=chat, message=mensaje):
+        context.user_data["esperando_tentador"] = False
+        tentador = mensaje.text.strip()
+        concursantes = obtener_concursantes(datos)
+        context.user_data["tentador_actual"] = tentador
+        botones = []
+        fila = []
+        for idx, nombre in enumerate(concursantes):
+            fila.append(InlineKeyboardButton(f"💘 {nombre}", callback_data=f"tent_{idx}"))
+            if len(fila) == 2:
+                botones.append(fila)
+                fila = []
+        if fila:
+            botones.append(fila)
+        await mensaje.reply_html(
+            f"🍎 Elige a qué concursante va a tentar <b>{html.escape(tentador)}</b>:",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
         return
 
-    # 5) Respuesta normal o intervención espontánea
-    bot_info = await context.bot.get_me()
-    alter_actual = datos.get("alter_ego")
-    patrones = [r"\bvex\b", rf"@{re.escape(bot_info.username)}"]
-    if alter_actual and alter_actual.get("nombre"):
-        patrones.append(rf"\b{re.escape(alter_actual['nombre'])}\b")
+    # Aviso @admin en el grupo
+    if chat.type in ("group", "supergroup") and re.search(r"(?i)(?:^|\s)@admin\b", mensaje.text):
+        owner_id = datos.get("owner_id")
+        if not owner_id:
+            creadora_id, creadora_user = await obtener_id_creadora_grupo(context, chat.id)
+            if creadora_id:
+                owner_id = creadora_id
+                datos["owner_id"] = creadora_id
+                if creadora_user:
+                    datos["owner_name"] = nombre_usuario(creadora_user)
+                guardar_datos(datos)
 
-    es_reply_a_vex = bool(
-        mensaje.reply_to_message
-        and mensaje.reply_to_message.from_user
-        and mensaje.reply_to_message.from_user.id == bot_info.id
-    )
-    es_mencion = any(re.search(rf"(?i){p}", texto) for p in patrones)
-
-    prob = FRECUENCIAS.get(datos.get("frecuencia", "normal"), FRECUENCIAS["normal"])["prob"]
-    interviene_solo = (not es_mencion and not es_reply_a_vex and len(texto) > 10 and random.random() < prob)
-
-    if es_mencion or es_reply_a_vex or interviene_solo:
-        await context.bot.send_chat_action(chat_id=chat.id, action="typing")
-        img_bytes = None
-        if mensaje.reply_to_message and mensaje.reply_to_message.photo:
-            try:
-                tg_file = await context.bot.get_file(mensaje.reply_to_message.photo[-1].file_id)
-                bio = io.BytesIO()
-                await tg_file.download_to_memory(bio)
-                img_bytes = bio.getvalue()
-            except Exception:
-                pass
-
-        if interviene_solo:
-            instruccion = (
-                f"Nadie te ha llamado, pero te metes por tu cuenta en la conversación tras el mensaje de {autor_lbl}: '{texto}'. "
-                "Suelta un comentario corto y oportuno."
+        if owner_id:
+            mencion_owner = f'<a href="tg://user?id={owner_id}">👑 Propietaria ({html.escape(datos.get("owner_name", "Admin"))})</a>'
+            menciones_extra = ""
+            for adm_id in datos.get("admins", []):
+                if adm_id != owner_id:
+                    menciones_extra += f' • <a href="tg://user?id={adm_id}">🛡️ Admin</a>'
+            quien_pide = user.mention_html() if (user and not user.is_bot) else "Un participante"
+            await mensaje.reply_html(
+                f"🚨 <b>¡Aviso de ayuda en La Isla!</b>\n"
+                f"👤 {quien_pide} necesita atención:\n"
+                f"👉 {mencion_owner}{menciones_extra}"
             )
         else:
-            instruccion = f"{autor_lbl} te habla directamente: '{texto}'. Respóndele siguiendo el hilo de la conversación."
+            await mensaje.reply_text("🚨 Aviso recibido, pero aún no se ha podido identificar a la propietaria del grupo.")
 
-        respuesta = await consultar_ia(datos, instruccion, incluir_historial=True, imagen_bytes=img_bytes)
-        await mensaje.reply_text(respuesta)
+    # Sala privada
+    sala = datos.get("sala_privada")
+    if chat.type == "private" and user and sala:
+        p1_id = sala.get("p1_id")
+        p2_id = sala.get("p2_id")
+        owner_id = datos.get("owner_id")
+
+        if user.id in {p1_id, p2_id, owner_id}:
+            remitente = nombre_usuario(user)
+            if user.id == p1_id:
+                remitente = sala["p1_nombre"]
+            elif user.id == p2_id:
+                remitente = sala["p2_nombre"]
+            elif user.id == owner_id:
+                remitente = "👑 Propietaria"
+
+            linea_registro = f"{remitente}: {mensaje.text[:140]}"
+            sala["mensajes"].append(linea_registro)
+            registrar_evento_concursante(sala["p1_nombre"], f"[{sala['tipo']}] {linea_registro}", datos)
+            registrar_evento_concursante(sala["p2_nombre"], f"[{sala['tipo']}] {linea_registro}", datos)
+            guardar_datos(datos)
+
+            reenvio = f"🔐 <b>[{html.escape(sala['tipo'])}] {html.escape(remitente)}:</b>\n{html.escape(mensaje.text)}"
+            for destino_id in {p1_id, p2_id, owner_id}:
+                if destino_id and destino_id != user.id:
+                    try:
+                        await context.bot.send_message(chat_id=destino_id, text=reenvio, parse_mode="HTML")
+                    except Exception:
+                        pass
+            return
+
+    # Seguimiento de actividad en el grupo
+    if chat.type in ("group", "supergroup") and user and not user.is_bot:
+        concursantes = obtener_concursantes(datos)
+        tentadores = [t["tentador"] for t in datos["tentaciones"]]
+        u_nombre = nombre_usuario(user)
+        u_full = user.full_name or u_nombre
+
+        concursante_emisor = None
+        for c in concursantes:
+            if c.lower() in (u_nombre.lower(), u_full.lower()):
+                concursante_emisor = c
+                break
+
+        objetivo_reply = ""
+        if mensaje.reply_to_message and mensaje.reply_to_message.from_user:
+            r_user = mensaje.reply_to_message.from_user
+            objetivo_reply = nombre_usuario(r_user)
+
+        if concursante_emisor:
+            es_con_tentacion = any(
+                t.lower() in objetivo_reply.lower() or t.lower() in mensaje.text.lower()
+                for t in tentadores
+            )
+            if es_con_tentacion:
+                registrar_evento_concursante(
+                    concursante_emisor,
+                    f"Tonteó/habló con tentación ({objetivo_reply or 'en chat'}): \"{mensaje.text[:70]}\"",
+                    datos,
+                    sumar_msg=True,
+                )
+            else:
+                registrar_evento_concursante(
+                    concursante_emisor,
+                    f"Dijo en el grupo: \"{mensaje.text[:70]}\"" if len(mensaje.text) > 12 else "",
+                    datos,
+                    sumar_msg=True,
+                )
+        else:
+            for c in concursantes:
+                if c.lower() in objetivo_reply.lower() or c.lower() in mensaje.text.lower():
+                    registrar_evento_concursante(
+                        c,
+                        f"Recibió acercamiento de {u_nombre}: \"{mensaje.text[:70]}\"",
+                        datos,
+                        sumar_msg=False,
+                    )
+                    break
+
+        guardar_datos(datos)
 
 
-# --- BOTONES INTERACTIVOS ---
+# --- GESTIÓN DE BOTONES ---
 async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user = query.from_user
     data = query.data
     datos = cargar_datos()
     registrar_miembro(user, datos)
+    chat_actual = query.message.chat if query.message else None
+    await es_propietaria_grupo(context, datos, user, chat=chat_actual)
 
-    if data == "conf_enviar":
-        texto_conf = context.user_data.pop("confesion_pendiente", None)
-        grupo_id = datos.get("grupo_id")
-        if not texto_conf or not grupo_id:
-            await query.answer("Nada pendiente para enviar.", show_alert=True)
-            return
-        await query.answer("¡Confesión enviada!")
-        comentario = await consultar_ia(
-            datos,
-            f"Alguien acaba de mandar esta confesión anónima al grupo: '{texto_conf}'. Añade un comentario breve metiendo un poco de salsa.",
-            incluir_historial=False,
+    # --- BOTONES ABIERTOS A TODOS LOS MIEMBROS (USUARIOS, PROPIETARIA Y ADMINS) ---
+    # 1) Ver Ranking
+    if data == "menu_ranking":
+        await query.answer()
+        guardar_datos(datos)
+        await query.message.reply_html(
+            texto_ranking(datos),
+            reply_markup=teclado_ranking(datos, user.id),
         )
-        await context.bot.send_message(
-            chat_id=grupo_id,
-            text=(
-                "🤫 <b>CONFESIÓN ANÓNIMA EN EL REFUGIO</b>\n\n"
-                f"💬 <i>\"{html.escape(texto_conf)}\"</i>\n\n"
-                f"🤖 <b>VEX opina:</b> {html.escape(comentario)}"
-            ),
-            parse_mode="HTML",
+        return
+
+    # 2) Decisión en 4ª Hoguera Final
+    if data.startswith("hfinal_"):
+        await query.answer("¡Decisión registrada!")
+        eleccion = data.split("_")[1]
+        quien = nombre_usuario(user)
+        quien_full = user.full_name or quien
+
+        map_resp = {
+            "solo": ("💔 SOLO/A", "💔 Decidió irse solo/a en la Hoguera Final"),
+            "pareja": ("💑 CON SU PAREJA", "💍 Decidió irse con su pareja en la Hoguera Final"),
+            "nuevo": ("🍎 CON UN NUEVO AMOR", "🍎 Dejó a su pareja por un nuevo amor"),
+        }
+        etiqueta, nuevo_estado = map_resp[eleccion]
+
+        for p in datos["parejas"]:
+            if p["p1"].lower() in (quien.lower(), quien_full.lower()) or p["p2"].lower() in (quien.lower(), quien_full.lower()):
+                p["estado"] = nuevo_estado
+                registrar_evento_concursante(p["p1"], f"Hoguera Final: {quien} eligió {etiqueta}", datos)
+                registrar_evento_concursante(p["p2"], f"Hoguera Final: {quien} eligió {etiqueta}", datos)
+                break
+
+        guardar_datos(datos)
+        await query.message.reply_html(
+            f"👑 <b>DECISIÓN EN LA HOGUERA FINAL</b>\n\n"
+            f"<b>{html.escape(quien)}</b> ha respondido a Sandra:\n"
+            f"👉 <b>¡Abandono La Isla {etiqueta}!</b> 🔥"
         )
-        await query.edit_message_text("✅ Tu confesión ya está publicada de forma anónima en El Refugio.")
         return
 
-    if data == "conf_cancelar":
-        context.user_data.pop("confesion_pendiente", None)
-        await query.answer("Cancelado.")
-        await query.edit_message_text("❌ Confesión cancelada.")
+    # 3) Dilema participativo "¿Tu pareja o tu tentación?"
+    if data in ("dilema_pareja", "dilema_tentacion"):
+        await query.answer("¡Elección registrada!")
+        quien = nombre_usuario(user)
+        quien_full = user.full_name or quien
+        eligio_pareja = data == "dilema_pareja"
+        texto_eleccion = "💑 A SU PAREJA" if eligio_pareja else "🍎 A SU TENTACIÓN"
+
+        for p in datos["parejas"]:
+            if p["p1"].lower() in (quien.lower(), quien_full.lower()) or p["p2"].lower() in (quien.lower(), quien_full.lower()):
+                registrar_evento_concursante(p["p1"], f"Dilema en villa: {quien} eligió {texto_eleccion}.", datos)
+                registrar_evento_concursante(p["p2"], f"Dilema en villa: {quien} eligió {texto_eleccion}.", datos)
+                break
+
+        guardar_datos(datos)
+        await query.message.reply_html(
+            f"⚖️ <b>{html.escape(quien)}</b> se ha mojado ante toda la villa:\n"
+            f"👉 Elige: <b>{texto_eleccion}</b> 🔥"
+        )
         return
 
-    if data == "ruleta_disparar":
-        chat = query.message.chat
-        quien = html.escape(nombre_bonito(user))
-        if random.randint(1, 6) == 1:
-            if await es_autorizado(context, datos, user, chat):
-                await query.answer("¡CLIC! Se encasquilló por ser admin.")
-                await query.edit_message_text(
-                    f"🔫 <b>¡BANG!</b>... pero la bala se encasquilló porque <b>{quien}</b> manda aquí. ¡Tongo!",
-                    parse_mode="HTML",
-                )
-                return
-            try:
-                hasta = datetime.now(timezone.utc) + timedelta(minutes=2)
-                await context.bot.restrict_chat_member(
-                    chat_id=chat.id,
-                    user_id=user.id,
-                    permissions=ChatPermissions(can_send_messages=False),
-                    until_date=hasta,
-                )
-                await query.answer("💥 ¡TE TOCÓ! 2 minutos silenciado.", show_alert=True)
-                await query.edit_message_text(
-                    f"💥 <b>¡BANG!</b>\n\n<b>{quien}</b> ha tenido mala suerte y se queda <b>2 minutos silenciado</b> por VEX. 🤫",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                await query.answer("💥 ¡Te tocó, pero me falta permiso para silenciarte!")
-                await query.edit_message_text(
-                    f"💥 <b>¡BANG!</b> A <b>{quien}</b> le tocó la bala, pero se libra porque no tengo permiso de restringir usuarios.",
-                    parse_mode="HTML",
-                )
-        else:
-            await query.answer("😅 *Clic*... ¡Te libraste!")
-            await query.edit_message_text(
-                f"😅 <i>*Clic*</i> — <b>{quien}</b> apretó el gatillo y sigue vivo.\n\n¿Alguien más se atreve?",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("💥 Apretar el gatillo", callback_data="ruleta_disparar")]
-                ]),
-            )
-        return
-
-    if data.startswith("qdq_"):
-        juego = datos.get("juego_activo")
-        if not juego:
-            await query.answer("Esta ronda ya terminó.", show_alert=True)
+    # Verificación estricta de propietaria del grupo
+    if data == "claim_owner":
+        if not await es_propietaria_grupo(context, datos, user, chat=chat_actual):
+            await query.answer("⛔ Solo la propietaria del grupo puede ejercer este rol.", show_alert=True)
             return
-        if user.id in juego.get("votantes", []):
-            await query.answer("Ya has votado en esta ronda.", show_alert=True)
-            return
+        await query.answer("👑 Verificada como propietaria del grupo.")
+        data = "menu_config"
 
-        elegido_id = int(data.split("_")[1])
-        juego["votantes"].append(user.id)
-        quien = html.escape(nombre_bonito(user))
-
-        if elegido_id == juego["autor_id"]:
-            datos["juego_activo"] = None
-            guardar_datos(datos)
-            await query.answer("¡BINGO! Has acertado.")
-            await query.edit_message_text(
-                f"🎉 <b>¡ACIERTO DE {quien}!</b>\n\n"
-                f"💬 <i>\"{html.escape(juego['frase'])}\"</i>\n\n"
-                f"👉 El culpable era <b>{html.escape(juego['autor_nombre'])}</b>.",
-                parse_mode="HTML",
-            )
-        else:
-            guardar_datos(datos)
-            await query.answer("❌ ¡Fallaste! Sigue abierto para los demás.", show_alert=True)
+    # --- RESTO DE BOTONES: EXCLUSIVOS DE PROPIETARIA DEL GRUPO Y ADMINISTRADORAS ---
+    if not await es_autorizada_grupo(context, datos, user, chat=chat_actual):
+        await query.answer("⛔ Solo la propietaria del grupo o las administradoras pueden usar este botón.", show_alert=True)
         return
 
-    if not await es_autorizado(context, datos, user):
-        await query.answer("⛔ Solo Ángel o los admins pueden tocar esto.", show_alert=True)
+    if data == "menu_principal":
+        await query.answer()
+        await query.edit_message_text(TEXTO_START, reply_markup=teclado_principal())
         return
 
-    if data == "cfg_volver":
-        context.user_data["editando"] = None
+    if data == "menu_comandos":
         await query.answer()
         await query.edit_message_text(
-            texto_panel_config(datos),
+            texto_comandos(),
             parse_mode="HTML",
-            reply_markup=teclado_panel_config(datos),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")]]),
         )
         return
 
-    if data == "cfg_reset_id":
-        datos["alter_ego"] = None
-        guardar_datos(datos)
-        await query.answer("Identidad restaurada a VEX.")
+    # --- BIENVENIDA, DESPEDIDA Y REGLAS ---
+    if data == "menu_bienvenida":
+        await query.answer()
         await query.edit_message_text(
-            texto_panel_config(datos),
+            f"👋 <b>Mensaje de Bienvenida actual:</b>\n\n{datos['texto_bienvenida']}\n\n"
+            "<i>(Usa <code>{usuario}</code> donde quieras que aparezca la mención del nuevo miembro)</i>",
             parse_mode="HTML",
-            reply_markup=teclado_panel_config(datos),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Editar Bienvenida", callback_data="edit_bienvenida")],
+                [InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")],
+            ]),
         )
         return
 
-    if data == "cfg_pers":
-        orden = ["dulce", "hdp", "adaptativo"]
-        actual = datos.get("personalidad", "adaptativo")
-        siguiente = orden[(orden.index(actual) + 1) % len(orden)]
-        datos["personalidad"] = siguiente
-        guardar_datos(datos)
-        await query.answer(f"Cambiado a {PERSONALIDADES[siguiente]['etiqueta']}")
+    if data == "menu_despedida":
+        await query.answer()
         await query.edit_message_text(
-            texto_panel_config(datos),
+            f"🚪 <b>Mensaje de Despedida actual:</b>\n\n{datos['texto_despedida']}\n\n"
+            "<i>(Usa <code>{usuario}</code> donde quieras que salga el nombre de quien sale)</i>",
             parse_mode="HTML",
-            reply_markup=teclado_panel_config(datos),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Editar Despedida", callback_data="edit_despedida")],
+                [InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")],
+            ]),
         )
         return
 
-    if data == "cfg_frec":
-        orden = ["menciones", "normal", "cotilla"]
-        actual = datos.get("frecuencia", "normal")
-        siguiente = orden[(orden.index(actual) + 1) % len(orden)]
-        datos["frecuencia"] = siguiente
-        guardar_datos(datos)
-        await query.answer(f"Frecuencia: {FRECUENCIAS[siguiente]['etiqueta']}")
+    if data == "menu_reglas":
+        await query.answer()
         await query.edit_message_text(
-            texto_panel_config(datos),
+            f"{datos['texto_reglas']}",
             parse_mode="HTML",
-            reply_markup=teclado_panel_config(datos),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Editar Reglas", callback_data="edit_reglas")],
+                [InlineKeyboardButton("📢 Publicar Reglas en el chat", callback_data="pub_reglas")],
+                [InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")],
+            ]),
         )
         return
 
-    if data == "cfg_sup":
-        datos["supervision"] = not datos.get("supervision", True)
-        guardar_datos(datos)
-        await query.answer("Supervisión actualizada.")
-        await query.edit_message_text(
-            texto_panel_config(datos),
-            parse_mode="HTML",
-            reply_markup=teclado_panel_config(datos),
-        )
+    if data == "pub_reglas":
+        await query.answer("Reglas publicadas.")
+        await query.message.reply_html(datos["texto_reglas"])
         return
 
-    if data == "cfg_foto":
-        datos["bromas_foto"] = not datos.get("bromas_foto", True)
-        guardar_datos(datos)
-        await query.answer("Bromas de foto actualizadas.")
-        await query.edit_message_text(
-            texto_panel_config(datos),
-            parse_mode="HTML",
-            reply_markup=teclado_panel_config(datos),
-        )
-        return
-
-    if data == "cfg_fant":
-        datos["patrulla_fantasmas"] = not datos.get("patrulla_fantasmas", True)
-        guardar_datos(datos)
-        await query.answer("Patrulla de fantasmas actualizada.")
-        await query.edit_message_text(
-            texto_panel_config(datos),
-            parse_mode="HTML",
-            reply_markup=teclado_panel_config(datos),
-        )
-        return
-
-    if data == "act_fantasma":
-        grupo_id = datos.get("grupo_id")
-        if not grupo_id:
-            await query.answer("Primero escribe /start en el grupo.", show_alert=True)
-            return
-        await query.answer("Buscando fantasmas y sin-foto...")
-        ok = await patrullar_fantasmas_y_sin_foto(context.bot, datos, grupo_id, manual=True)
-        if not ok:
-            await query.message.reply_text("Aún necesito registrar un par de miembros en el grupo.")
-        return
-
-    if data == "act_broma":
-        grupo_id = datos.get("grupo_id")
-        if not grupo_id:
-            await query.answer("Primero escribe /start en el grupo.", show_alert=True)
-            return
-        await query.answer("Generando meme...")
-        ok = await enviar_broma_foto_grupo(context.bot, datos, grupo_id)
-        if not ok:
-            await query.message.reply_text("Aún no tengo miembros registrados en el grupo para hacer el montaje.")
-        return
-
-    if data == "act_juego":
-        grupo_id = datos.get("grupo_id")
-        if not grupo_id:
-            await query.answer("Primero escribe /start en el grupo.", show_alert=True)
-            return
-        await query.answer("Lanzando juego...")
-        ok = await lanzar_juego_quien_dijo(context.bot, datos, grupo_id)
-        if not ok:
-            await query.message.reply_text("Aún necesito más mensajes en el historial para lanzar el juego.")
-        return
-
-    if data in ("cfg_bienvenida", "cfg_despedida", "cfg_reglas"):
+    if data in ("edit_bienvenida", "edit_despedida", "edit_reglas"):
         await query.answer()
         campo = data.split("_")[1]
-        clave = f"texto_{campo}"
-        botones = [[InlineKeyboardButton("✏️ Editar texto", callback_data=f"edit_{campo}")]]
-        if campo == "reglas":
-            botones.append([InlineKeyboardButton("🖼️ Subir foto de normas", callback_data="edit_reglas_foto")])
-            if datos.get("reglas_foto_id"):
-                botones.append([InlineKeyboardButton("🗑️ Quitar foto de normas", callback_data="del_reglas_foto")])
-            botones.append([InlineKeyboardButton("📢 Publicar reglas en grupo", callback_data="pub_reglas")])
-        botones.append([InlineKeyboardButton("🔙 Volver", callback_data="cfg_volver")])
+        context.user_data["editando_texto"] = campo
+        nombres = {"bienvenida": "Bienvenida", "despedida": "Despedida", "reglas": "Reglas"}
+        await query.edit_message_text(
+            f"✏️ Escribe ahora el nuevo texto para <b>{nombres[campo]}</b>:\n\n"
+            "<i>Puedes incluir <code>{usuario}</code> si quieres que Sandra mencione a la persona.</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancelar", callback_data=f"menu_{campo}")]]),
+        )
+        return
 
-        estado_foto = ""
-        if campo == "reglas":
-            estado_foto = "\n\n🖼️ <b>Foto de normas:</b> " + ("✅ Guardada (se enviará la imagen)" if datos.get("reglas_foto_id") else "❌ Ninguna (se enviará texto)")
+    # --- PRUEBAS PRINCIPALES, SECUNDARIAS Y PUNTOS ---
+    if data == "menu_pruebas":
+        await query.answer()
+        await query.edit_message_text(
+            "🎯 <b>Pruebas y Juegos de La Isla</b>\n\n"
+            f"• <b>Prueba Principal:</b> <code>+{PUNTOS_PRINCIPAL} pts</code> (Auto Lunes, Miércoles y Viernes a las 11:00)\n"
+            f"• <b>Pruebas Rápidas y Tentaciones:</b> <code>+{PUNTOS_SECUNDARIA} pts</code>\n\n"
+            "Elige qué prueba quieres lanzar:",
+            parse_mode="HTML",
+            reply_markup=teclado_menu_pruebas(datos),
+        )
+        return
+
+    if data == "toggle_autopruebas":
+        datos["auto_pruebas"] = not datos.get("auto_pruebas", True)
+        if query.message and query.message.chat.type in ("group", "supergroup"):
+            datos["grupo_principal_id"] = query.message.chat_id
+        guardar_datos(datos)
+        estado_txt = "activadas (L-X-V 11:00)" if datos["auto_pruebas"] else "pausadas"
+        await query.answer(f"Pruebas automáticas {estado_txt}.")
+        await query.edit_message_reply_markup(reply_markup=teclado_menu_pruebas(datos))
+        return
+
+    if data == "lanzar_principal":
+        await query.answer("Lanzando Prueba Principal...")
+        if query.message and query.message.chat.type in ("group", "supergroup"):
+            datos["grupo_principal_id"] = query.message.chat_id
+        datos["auto_pruebas"] = True
+        texto, teclado = construir_mensaje_prueba_principal(datos, origen="manual")
+        await query.message.reply_html(texto, reply_markup=teclado)
+        return
+
+    if data == "fin_principal":
+        await query.answer("Prueba Principal finalizada.")
+        activa = datos.get("prueba_principal_activa")
+        datos["prueba_principal_activa"] = None
+        datos["auto_pruebas"] = False
+        guardar_datos(datos)
+        titulo_fin = html.escape(activa["titulo"]) if activa else "Prueba Principal"
+        await query.edit_message_text(
+            f"🛑 <b>{titulo_fin} finalizada.</b>\n"
+            "⏸️ El envío automático (L-X-V 11:00) queda pausado hasta que pulses /pruebaprincipal.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")]]),
+        )
+        return
+
+    if data.startswith("sec_"):
+        await query.answer()
+        clave = data.split("_")[1]
+        titulo_cat, lista_preguntas = PRUEBAS_SECUNDARIAS.get(clave, PRUEBAS_SECUNDARIAS["preguntas"])
+        consigna = random.choice(lista_preguntas)
+
+        filas_botones = []
+        if clave == "dilema":
+            filas_botones.append([
+                InlineKeyboardButton("💑 Elijo a mi Pareja", callback_data="dilema_pareja"),
+                InlineKeyboardButton("🍎 Elijo a mi Tentación", callback_data="dilema_tentacion"),
+            ])
+        filas_botones.append([
+            InlineKeyboardButton(f"🏅 Dar +{PUNTOS_SECUNDARIA} pts (Admin)", callback_data=f"darpuntos_{PUNTOS_SECUNDARIA}")
+        ])
+        filas_botones.append([InlineKeyboardButton("🔄 Otra de este tipo", callback_data=f"sec_{clave}")])
+
+        await query.message.reply_html(
+            f"🎲 <b>PRUEBA RÁPIDA: {html.escape(titulo_cat)}</b>\n\n"
+            f"{html.escape(consigna)}\n\n"
+            f"⭐ <b>Recompensa:</b> <code>+{PUNTOS_SECUNDARIA} puntos</code> para las parejas participantes.",
+            reply_markup=InlineKeyboardMarkup(filas_botones),
+        )
+        return
+
+    if data.startswith("darpuntos_"):
+        await query.answer()
+        cantidad = int(data.split("_")[1])
+        if not datos["parejas"]:
+            await query.message.reply_text("Aún no hay parejas creadas con /crearpareja.")
+            return
+
+        botones = []
+        for idx, p in enumerate(datos["parejas"]):
+            botones.append([
+                InlineKeyboardButton(
+                    f"➕ {cantidad} pts → {p['p1']} y {p['p2']} ({p.get('puntos', 0)} pts)",
+                    callback_data=f"pts_{cantidad}_{idx}",
+                )
+            ])
+        botones.append([InlineKeyboardButton("🏆 Ver Ranking", callback_data="menu_ranking")])
+
+        await query.message.reply_html(
+            f"🏅 <b>Asignar +{cantidad} puntos</b>\n\nPulsa sobre la pareja (o parejas) que han superado la prueba:",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+        return
+
+    if data.startswith("pts_"):
+        _, cant_str, idx_str = data.split("_")
+        cantidad = int(cant_str)
+        idx = int(idx_str)
+        if idx >= len(datos["parejas"]):
+            await query.answer("Pareja no encontrada.", show_alert=True)
+            return
+
+        p = datos["parejas"][idx]
+        p["puntos"] = p.get("puntos", 0) + cantidad
+        tipo_p = "Prueba Principal" if cantidad >= PUNTOS_PRINCIPAL else "Prueba Rápida"
+        registrar_evento_concursante(p["p1"], f"Ganó +{cantidad} pts en {tipo_p} (Total: {p['puntos']} pts).", datos)
+        registrar_evento_concursante(p["p2"], f"Ganó +{cantidad} pts en {tipo_p} (Total: {p['puntos']} pts).", datos)
+        guardar_datos(datos)
+
+        await query.answer(f"¡+{cantidad} pts sumados!")
+        await query.message.reply_html(
+            f"🎉 <b>¡Puntos sumados en La Isla!</b>\n\n"
+            f"💑 Pareja: <b>{html.escape(p['p1'])} y {html.escape(p['p2'])}</b>\n"
+            f"➕ Ganan: <b>+{cantidad} puntos</b> ({tipo_p})\n"
+            f"🏆 Total acumulado: <b>{p['puntos']} puntos</b>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📊 Ver Ranking completo", callback_data="menu_ranking")]]),
+        )
+        return
+
+    # --- HOGUERAS ---
+    if data == "menu_hoguera":
+        await query.answer()
+        await query.edit_message_text(
+            "🔥 <b>Hogueras de La Isla</b>\n\nSelecciona qué hoguera quieres abrir:",
+            parse_mode="HTML",
+            reply_markup=teclado_hogueras(),
+        )
+        return
+
+    if data in ("hog_1", "hog_2"):
+        await query.answer()
+        titulo = "🔥 <b>1ª Hoguera de chicas</b>" if data == "hog_1" else "🔥 <b>2ª Hoguera de chicos</b>"
+        cuerpo = (
+            "Bienvenidos a la hoguera. Esta noche descubriréis si vuestras parejas os están respetando... "
+            "o si la tentación ya ha cruzado todos los límites. ¿Queréis ver imágenes?"
+        )
+        await query.edit_message_text(
+            f"{titulo}\n\n{cuerpo}",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📱 Ver imágenes de un concursante", callback_data="menu_imagenes")],
+                [InlineKeyboardButton("🔙 Volver a Hogueras", callback_data="menu_hoguera")],
+                [InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")],
+            ]),
+        )
+        return
+
+    if data == "hog_3":
+        await query.answer()
+        concursantes = obtener_concursantes(datos)
+        if len(concursantes) < 2:
+            await query.edit_message_text(
+                "⚡ <b>3ª Hoguera de confrontación</b>\n\nNecesitas al menos una pareja creada con /crearpareja.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver", callback_data="menu_hoguera")]]),
+            )
+            return
+
+        botones = []
+        for idx, nombre in enumerate(concursantes):
+            botones.append([InlineKeyboardButton(f"👤 {nombre}", callback_data=f"conf1_{idx}")])
+        botones.append([InlineKeyboardButton("🔙 Volver", callback_data="menu_hoguera")])
 
         await query.edit_message_text(
-            f"📝 <b>Configuración de {campo}:</b>\n\n{html.escape(datos[clave])}{estado_foto}",
+            "⚡ <b>3ª Hoguera de confrontación</b>\n\nElige a la <b>primera persona</b> que entrará en el privado de confrontación:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(botones),
         )
         return
 
-    if data == "edit_reglas_foto":
+    if data.startswith("conf1_"):
         await query.answer()
-        context.user_data["editando"] = "reglas_foto"
+        idx1 = int(data.split("_")[1])
+        concursantes = obtener_concursantes(datos)
+        botones = []
+        for idx2, nombre in enumerate(concursantes):
+            if idx2 != idx1:
+                botones.append([InlineKeyboardButton(f"👤 {nombre}", callback_data=f"conf2_{idx1}_{idx2}")])
+        botones.append([InlineKeyboardButton("🔙 Volver", callback_data="hog_3")])
+
         await query.edit_message_text(
-            "🖼️ Envía ahora la <b>foto de las normas</b> de El Refugio.\n\n"
-            "La guardaré tal cual para enviarla cuando pidan /reglas y leeré el texto de la imagen para memorizarlas.",
+            f"⚡ Confrontación para <b>{html.escape(concursantes[idx1])}</b>.\n\nElige ahora a la <b>segunda persona</b>:",
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancelar", callback_data="cfg_volver")]]),
+            reply_markup=InlineKeyboardMarkup(botones),
         )
         return
 
-    if data == "del_reglas_foto":
-        datos["reglas_foto_id"] = None
-        guardar_datos(datos)
-        await query.answer("Foto de normas eliminada.")
-        await query.edit_message_text(
-            "✅ Foto eliminada. A partir de ahora /reglas enviará el texto guardado.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver", callback_data="cfg_reglas")]]),
-        )
-        return
-
-    if data.startswith("edit_"):
+    if data.startswith("conf2_"):
         await query.answer()
-        campo = data.split("_")[1]
-        context.user_data["editando"] = campo
+        _, i1, i2 = data.split("_")
+        concursantes = obtener_concursantes(datos)
+        p1 = concursantes[int(i1)]
+        p2 = concursantes[int(i2)]
+        await iniciar_sala_privada(query, context, datos, "⚡ Hoguera de Confrontación", p1, p2, minutos=0)
+        return
+
+    if data == "hog_4":
+        await query.answer()
         await query.edit_message_text(
-            f"✏️ Escribe ahora el nuevo texto para <b>{campo}</b>:",
+            "👑 <b>4ª Hoguera final</b>\n\n"
+            "Ha llegado el momento decisivo de La Isla. Esta noche debéis responder a la gran pregunta:\n"
+            "<b>¿Cómo queréis abandonar La Isla?</b>\n\n"
+            "<i>Pulsa abajo sobre tu decisión final:</i>",
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancelar", callback_data="cfg_volver")]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💔 Abandonar La Isla SOLO/A", callback_data="hfinal_solo")],
+                [InlineKeyboardButton("💑 Abandonar La Isla CON MI PAREJA", callback_data="hfinal_pareja")],
+                [InlineKeyboardButton("🍎 Abandonar La Isla CON UN NUEVO AMOR", callback_data="hfinal_nuevo")],
+                [InlineKeyboardButton("🔙 Volver a Hogueras", callback_data="menu_hoguera")],
+            ]),
         )
         return
 
-    if data == "pub_reglas":
-        grupo_id = datos.get("grupo_id")
-        if not grupo_id:
-            await query.answer("Grupo no vinculado aún.", show_alert=True)
+    # --- CITAS ---
+    if data == "menu_citas":
+        await query.answer()
+        sala = datos.get("sala_privada")
+        botones = [[InlineKeyboardButton("💘 Iniciar nueva Cita Privada", callback_data="cita_nueva")]]
+        texto = "💘 <b>Citas de La Isla</b>\n\nOrganiza una cita privada entre un concursante y una tentación."
+        if sala:
+            texto += f"\n\n🔐 <b>Sala abierta ahora:</b> {html.escape(sala['tipo'])} ({html.escape(sala['p1_nombre'])} y {html.escape(sala['p2_nombre'])})"
+            botones.append([InlineKeyboardButton("🔚 Finalizar Cita actual (/fincita)", callback_data="cerrar_sala")])
+        botones.append([InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")])
+
+        await query.edit_message_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(botones))
+        return
+
+    if data == "cita_nueva":
+        await query.answer()
+        concursantes = obtener_concursantes(datos)
+        if not concursantes or not datos["tentaciones"]:
+            await query.edit_message_text(
+                "Necesitas tener al menos una pareja (/crearpareja) y una tentación (/creartentacion).",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver", callback_data="menu_citas")]]),
+            )
             return
-        await query.answer("Reglas publicadas.")
-        if datos.get("reglas_foto_id"):
-            await context.bot.send_photo(
-                chat_id=grupo_id,
-                photo=datos["reglas_foto_id"],
-                caption="📜 <b>NORMAS DE EL REFUGIO</b>",
+
+        botones = []
+        for idx, nombre in enumerate(concursantes):
+            botones.append([InlineKeyboardButton(f"👤 {nombre}", callback_data=f"cita1_{idx}")])
+        botones.append([InlineKeyboardButton("🔙 Volver", callback_data="menu_citas")])
+
+        await query.edit_message_text(
+            "💘 <b>Nueva Cita Privada</b>\n\nPaso 1: Elige al <b>concursante</b> que tendrá la cita:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+        return
+
+    if data.startswith("cita1_"):
+        await query.answer()
+        idx1 = int(data.split("_")[1])
+        concursantes = obtener_concursantes(datos)
+        botones = []
+        for idx2, t in enumerate(datos["tentaciones"]):
+            botones.append([InlineKeyboardButton(f"🍎 {t['tentador']}", callback_data=f"cita2_{idx1}_{idx2}")])
+        botones.append([InlineKeyboardButton("🔙 Volver", callback_data="cita_nueva")])
+
+        await query.edit_message_text(
+            f"💘 Cita para <b>{html.escape(concursantes[idx1])}</b>.\n\nPaso 2: Elige con qué <b>tentación</b> tendrá la cita:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+        return
+
+    if data.startswith("cita2_"):
+        await query.answer()
+        _, i1, i2 = data.split("_")
+        concursantes = obtener_concursantes(datos)
+        p1 = concursantes[int(i1)]
+        p2 = datos["tentaciones"][int(i2)]["tentador"]
+        await query.edit_message_text(
+            f"⏱️ <b>Duración de la cita</b> entre <b>{html.escape(p1)}</b> y <b>{html.escape(p2)}</b>:\n\n"
+            "Elige cuánto tiempo durará la cita o si quieres cerrarla tú manualmente con <code>/fincita</code>:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("⏱️ 5 min", callback_data=f"citatime_{i1}_{i2}_5"),
+                    InlineKeyboardButton("⏱️ 10 min", callback_data=f"citatime_{i1}_{i2}_10"),
+                ],
+                [
+                    InlineKeyboardButton("⏱️ 15 min", callback_data=f"citatime_{i1}_{i2}_15"),
+                    InlineKeyboardButton("⏱️ 30 min", callback_data=f"citatime_{i1}_{i2}_30"),
+                ],
+                [InlineKeyboardButton("♾️ Sin límite (cerrar con /fincita)", callback_data=f"citatime_{i1}_{i2}_0")],
+                [InlineKeyboardButton("🔙 Volver", callback_data=f"cita1_{i1}")],
+            ]),
+        )
+        return
+
+    if data.startswith("citatime_"):
+        await query.answer()
+        _, i1, i2, mins_str = data.split("_")
+        concursantes = obtener_concursantes(datos)
+        p1 = concursantes[int(i1)]
+        p2 = datos["tentaciones"][int(i2)]["tentador"]
+        minutos = int(mins_str)
+        await iniciar_sala_privada(query, context, datos, "💘 Cita Privada", p1, p2, minutos=minutos)
+        return
+
+    if data == "cerrar_sala":
+        sala = datos.get("sala_privada")
+        if not sala:
+            await query.answer("No hay sala abierta.", show_alert=True)
+            return
+        await query.answer("Cita finalizada.")
+        resumen = await cerrar_sala_activa(context.bot, datos, " (cerrada por la administración)")
+        await query.edit_message_text(
+            resumen or "✅ Sala cerrada.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")]]),
+        )
+        return
+
+    # --- IMÁGENES ---
+    if data == "menu_imagenes":
+        await query.answer()
+        concursantes = obtener_concursantes(datos)
+        if not concursantes:
+            await query.edit_message_text(
+                "📱 <b>Imágenes para... :</b>\n\nAún no hay concursantes creados. Usa /crearpareja primero.",
                 parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")]]),
+            )
+            return
+
+        await query.edit_message_text(
+            "📱 <b>Imágenes para... :</b>\n\nPulsa sobre el concursante para generar sus imágenes con todo lo ocurrido:",
+            parse_mode="HTML",
+            reply_markup=teclado_imagenes(datos),
+        )
+        return
+
+    if data.startswith("img_"):
+        await query.answer("Generando imágenes de la tablet...")
+        idx = int(data.split("_")[1])
+        concursantes = obtener_concursantes(datos)
+        if idx >= len(concursantes):
+            await query.edit_message_text("Ese concursante ya no está en la lista.")
+            return
+
+        nombre = concursantes[idx]
+        pareja_info = "Sin pareja"
+        for p in datos["parejas"]:
+            if p["p1"].lower() == nombre.lower():
+                pareja_info = f"Con {p['p2']} ({p.get('estado', '💚 Van bien')} - {p.get('puntos', 0)} pts)"
+                break
+            if p["p2"].lower() == nombre.lower():
+                pareja_info = f"Con {p['p1']} ({p.get('estado', '💚 Van bien')} - {p.get('puntos', 0)} pts)"
+                break
+
+        tentadores = [t["tentador"] for t in datos["tentaciones"] if t["objetivo"].lower() == nombre.lower()]
+        info_act = datos["actividad"].get(nombre.lower(), {"mensajes": 0, "eventos": []})
+        eventos = info_act.get("eventos", [])
+
+        resumen_eventos = "\n".join(f"• {html.escape(e)}" for e in eventos[-6:]) if eventos else "• Sin movimientos comprometedores todavía."
+        caption = (
+            f"📱 <i>Sandra enciende la tablet...</i>\n\n"
+            f"<b>¡{html.escape(nombre)}, hay más imágenes para ti!</b> 🔥\n\n"
+            f"💑 <b>Pareja:</b> {html.escape(pareja_info)}\n"
+            f"🍎 <b>Tentación:</b> {html.escape(', '.join(tentadores)) if tentadores else 'Ninguna aún'}\n\n"
+            f"🎬 <b>Lo que ha pasado hasta ahora:</b>\n{resumen_eventos}"
+        )
+
+        imagen_png = generar_imagen_tablet(nombre, pareja_info, tentadores, info_act)
+        if imagen_png:
+            await query.message.reply_photo(
+                photo=imagen_png,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📱 Elegir otro concursante", callback_data="menu_imagenes")],
+                    [InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")],
+                ]),
             )
         else:
-            await context.bot.send_message(chat_id=grupo_id, text=datos["texto_reglas"], parse_mode="HTML")
+            await query.edit_message_text(
+                caption,
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📱 Elegir otro concursante", callback_data="menu_imagenes")],
+                    [InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")],
+                ]),
+            )
+        return
+
+    # --- PAREJAS Y TENTACIONES ---
+    if data == "menu_parejas":
+        await query.answer()
+        botones = []
+        if datos["parejas"]:
+            botones.append([InlineKeyboardButton("✏️ Cambiar estado de una pareja", callback_data="cfg_estados")])
+            botones.append([InlineKeyboardButton("🏆 Ver Ranking de Puntos", callback_data="menu_ranking")])
+        botones.append([InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")])
+
+        await query.edit_message_text(
+            texto_parejas(datos),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+        return
+
+    if data == "menu_tentaciones":
+        await query.answer()
+        await query.edit_message_text(
+            texto_tentaciones(datos),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")]]),
+        )
+        return
+
+    if data.startswith("tent_"):
+        await query.answer()
+        idx = int(data.split("_")[1])
+        concursantes = obtener_concursantes(datos)
+        if idx >= len(concursantes):
+            await query.edit_message_text("Ese concursante ya no está disponible.")
+            return
+
+        objetivo = concursantes[idx]
+        tentador = context.user_data.get("tentador_actual") or nombre_usuario(user)
+
+        encontrado = False
+        for t in datos["tentaciones"]:
+            if t["tentador"].lower() == tentador.lower():
+                t["objetivo"] = objetivo
+                encontrado = True
+                break
+        if not encontrado:
+            datos["tentaciones"].append({"tentador": tentador, "objetivo": objetivo})
+
+        registrar_evento_concursante(objetivo, f"🍎 {tentador} declaró que va a por {objetivo}.", datos)
+        guardar_datos(datos)
+
+        await query.edit_message_text(
+            f"🍎 <b>¡Tentación confirmada!</b>\n\n"
+            f"<b>{html.escape(tentador)}</b> va a por <b>{html.escape(objetivo)}</b>. 🔥",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🍎 Ver todas las tentaciones", callback_data="menu_tentaciones")],
+                [InlineKeyboardButton("🏠 Menú principal", callback_data="menu_principal")],
+            ]),
+        )
+        return
+
+    # --- CONFIGURACIÓN ---
+    if data == "menu_config":
+        await query.answer()
+        es_prop = await es_propietaria_grupo(context, datos, user, chat=chat_actual)
+        botones = [
+            [InlineKeyboardButton("💔 Cambiar estado de pareja", callback_data="cfg_estados")],
+            [InlineKeyboardButton("🗑️ Borrar pareja o tentación", callback_data="cfg_borrar")],
+        ]
+        if es_prop:
+            botones.append([InlineKeyboardButton("👑 Gestionar Admins del bot", callback_data="cfg_admins")])
+        botones.append([InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")])
+
+        await query.edit_message_text(
+            f"⚙️ <b>Configuración de Sandra</b>\n\n"
+            f"👑 Propietaria del grupo: <b>{html.escape(datos['owner_name'])}</b>\n"
+            f"🛡️ Admins autorizadas: <b>{len(datos['admins'])}</b>\n\n"
+            "<i>Solo la propietaria del grupo puede añadir o quitar administradoras.</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
         return
 
     if data == "cfg_admins":
+        if not await es_propietaria_grupo(context, datos, user, chat=chat_actual):
+            await query.answer("⛔ Solo la propietaria del grupo puede gestionar admins.", show_alert=True)
+            return
         await query.answer()
         botones = []
-        for adm_id in datos.get("admins", []):
+
+        for adm_id in datos["admins"]:
             info = datos["miembros"].get(str(adm_id), {})
-            et = info.get("etiqueta", str(adm_id))
-            botones.append([InlineKeyboardButton(f"❌ Quitar admin: {et}", callback_data=f"rmadm_{adm_id}")])
+            etiqueta = info.get("user") or str(adm_id)
+            botones.append([InlineKeyboardButton(f"❌ Quitar admin: {etiqueta}", callback_data=f"rmadm_{adm_id}")])
 
-        for uid_str, info in list(datos.get("miembros", {}).items())[:12]:
+        for uid_str, info in list(datos["miembros"].items())[:12]:
             uid_int = info["id"]
-            if uid_int != datos.get("owner_id") and uid_int not in datos.get("admins", []):
-                botones.append([InlineKeyboardButton(f"➕ Hacer admin: {info['etiqueta']}", callback_data=f"addadm_{uid_int}")])
+            if uid_int != datos["owner_id"] and uid_int not in datos["admins"]:
+                botones.append([InlineKeyboardButton(f"➕ Hacer admin: {info['user']}", callback_data=f"addadm_{uid_int}")])
 
-        botones.append([InlineKeyboardButton("🔙 Volver", callback_data="cfg_volver")])
+        botones.append([InlineKeyboardButton("🔙 Volver a Configuración", callback_data="menu_config")])
+
         await query.edit_message_text(
-            "👑 <b>Admins de VEX en El Refugio</b>\n\nPulsa para dar o quitar acceso a /config:",
+            "👑 <b>Gestionar Admins de Sandra</b>\n\n"
+            "Pulsa sobre cualquier miembro de abajo para darle o quitarle permiso de admin (o responde a un mensaje suyo con <code>/addadmin</code>):",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(botones),
         )
         return
 
     if data.startswith("addadm_"):
+        if not await es_propietaria_grupo(context, datos, user, chat=chat_actual):
+            await query.answer("⛔ Solo la propietaria del grupo puede añadir admins.", show_alert=True)
+            return
         nuevo_id = int(data.split("_")[1])
         if nuevo_id not in datos["admins"]:
             datos["admins"].append(nuevo_id)
             guardar_datos(datos)
-        await query.answer("Admin añadido.")
+        await query.answer("✅ Admin añadida.")
         await query.edit_message_text(
-            "✅ Nuevo admin autorizado.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver", callback_data="cfg_admins")]]),
+            "✅ Permiso de admin concedido.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver a Admins", callback_data="cfg_admins")]]),
         )
         return
 
     if data.startswith("rmadm_"):
+        if not await es_propietaria_grupo(context, datos, user, chat=chat_actual):
+            await query.answer("⛔ Solo la propietaria del grupo puede quitar admins.", show_alert=True)
+            return
         adm_id = int(data.split("_")[1])
         if adm_id in datos["admins"]:
             datos["admins"].remove(adm_id)
             guardar_datos(datos)
-        await query.answer("Admin eliminado.")
+        await query.answer("Admin eliminada.")
         await query.edit_message_text(
-            "✅ Admin eliminado.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver", callback_data="cfg_admins")]]),
+            "✅ Admin eliminada correctamente.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver a Admins", callback_data="cfg_admins")]]),
+        )
+        return
+
+    if data == "cfg_estados":
+        await query.answer()
+        if not datos["parejas"]:
+            await query.edit_message_text(
+                "No hay parejas creadas todavía.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver", callback_data="menu_config")]]),
+            )
+            return
+
+        botones = []
+        for idx, p in enumerate(datos["parejas"]):
+            botones.append([
+                InlineKeyboardButton(f"{p['p1']} y {p['p2']} ({p.get('estado', '💚 Van bien')})", callback_data=f"estsel_{idx}")
+            ])
+        botones.append([InlineKeyboardButton("🔙 Volver a Configuración", callback_data="menu_config")])
+
+        await query.edit_message_text(
+            "💔 <b>Cambiar estado de pareja</b>\n\nElige la pareja que quieres actualizar:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+        return
+
+    if data.startswith("estsel_"):
+        await query.answer()
+        idx = int(data.split("_")[1])
+        p = datos["parejas"][idx]
+        await query.edit_message_text(
+            f"Elige el nuevo estado para <b>{html.escape(p['p1'])} y {html.escape(p['p2'])}</b>:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💚 Van bien", callback_data=f"estset_{idx}_0")],
+                [InlineKeyboardButton("💛 Hay dudas", callback_data=f"estset_{idx}_1")],
+                [InlineKeyboardButton("❤️‍🔥 En crisis", callback_data=f"estset_{idx}_2")],
+                [InlineKeyboardButton("💔 Rotos", callback_data=f"estset_{idx}_3")],
+                [InlineKeyboardButton("🔙 Volver", callback_data="cfg_estados")],
+            ]),
+        )
+        return
+
+    if data.startswith("estset_"):
+        _, idx_str, cod = data.split("_")
+        idx = int(idx_str)
+        estados_mapa = {
+            "0": "💚 Van bien",
+            "1": "💛 Hay dudas",
+            "2": "❤️‍🔥 En crisis",
+            "3": "💔 Rotos",
+        }
+        nuevo = estados_mapa[cod]
+        p = datos["parejas"][idx]
+        p["estado"] = nuevo
+        registrar_evento_concursante(p["p1"], f"Estado de pareja actualizado a: {nuevo}", datos)
+        registrar_evento_concursante(p["p2"], f"Estado de pareja actualizado a: {nuevo}", datos)
+        guardar_datos(datos)
+        await query.answer("Estado actualizado.")
+        await query.edit_message_text(
+            texto_parejas(datos),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver al menú", callback_data="menu_principal")]]),
+        )
+        return
+
+    if data == "cfg_borrar":
+        await query.answer()
+        botones = []
+        for idx, p in enumerate(datos["parejas"]):
+            botones.append([InlineKeyboardButton(f"🗑️ Pareja: {p['p1']} y {p['p2']}", callback_data=f"delp_{idx}")])
+        for idx, t in enumerate(datos["tentaciones"]):
+            botones.append([InlineKeyboardButton(f"🗑️ Tentación: {t['tentador']} -> {t['objetivo']}", callback_data=f"delt_{idx}")])
+        botones.append([InlineKeyboardButton("🔙 Volver a Configuración", callback_data="menu_config")])
+
+        await query.edit_message_text(
+            "🗑️ <b>Borrar pareja o tentación</b>\n\nPulsa sobre lo que quieras eliminar:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(botones),
+        )
+        return
+
+    if data.startswith("delp_"):
+        idx = int(data.split("_")[1])
+        if idx < len(datos["parejas"]):
+            datos["parejas"].pop(idx)
+            guardar_datos(datos)
+        await query.answer("Pareja eliminada.")
+        await query.edit_message_text(
+            "✅ Pareja eliminada.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver a Configuración", callback_data="menu_config")]]),
+        )
+        return
+
+    if data.startswith("delt_"):
+        idx = int(data.split("_")[1])
+        if idx < len(datos["tentaciones"]):
+            datos["tentaciones"].pop(idx)
+            guardar_datos(datos)
+        await query.answer("Tentación eliminada.")
+        await query.edit_message_text(
+            "✅ Tentación eliminada.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Volver a Configuración", callback_data="menu_config")]]),
         )
         return
 
 
-# --- TAREAS AUTOMÁTICAS PERIÓDICAS ---
-async def bucle_bromas_auto(bot):
-    while True:
-        await asyncio.sleep(4 * 3600)
-        try:
-            datos = cargar_datos()
-            if datos.get("bromas_foto", True) and datos.get("grupo_id") and len(datos.get("miembros", {})) >= 2:
-                await enviar_broma_foto_grupo(bot, datos, datos["grupo_id"])
-        except Exception as e:
-            logger.error("Error en broma automática: %s", e)
-
-
-async def bucle_patrulla_fantasmas(bot):
-    while True:
-        await asyncio.sleep(5 * 3600)
-        try:
-            datos = cargar_datos()
-            if datos.get("patrulla_fantasmas", True) and datos.get("grupo_id") and len(datos.get("miembros", {})) >= 1:
-                await patrullar_fantasmas_y_sin_foto(bot, datos, datos["grupo_id"], manual=False)
-        except Exception as e:
-            logger.error("Error en patrulla de fantasmas: %s", e)
-
-
-async def post_init(app):
-    await app.bot.set_my_commands([
-        BotCommand("start", "Conectar VEX o enviar confesiones anónimas"),
-        BotCommand("config", "Panel de control de VEX (Ángel y admins)"),
-        BotCommand("reglas", "Ver las normas de El Refugio"),
-        BotCommand("fantasmas", "Cazar a los que no hablan o van sin foto"),
-        BotCommand("resumen", "Resumen rápido de lo último hablado en el chat"),
-        BotCommand("ranking", "Ver los más activos y los muebles del chat"),
-        BotCommand("roast", "Análisis o traje a medida a un usuario"),
-        BotCommand("poligrafo", "Detector de mentiras a un mensaje"),
-        BotCommand("oraculo", "Hacerle una pregunta al oráculo de VEX"),
-        BotCommand("ruleta", "Jugar a la ruleta rusa (mute 2 min)"),
-        BotCommand("broma", "Lanzar meme con foto de perfil (admins)"),
-        BotCommand("juego", "Lanzar juego ¿Quién dijo qué? (admins)"),
-    ])
-    asyncio.create_task(bucle_bromas_auto(app.bot))
-    asyncio.create_task(bucle_patrulla_fantasmas(app.bot))
-
-
 def main():
-    app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
+    app = ApplicationBuilder().token(TOKEN).post_init(post_init_app).build()
 
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("config", cmd_config))
-    app.add_handler(CommandHandler("reglas", cmd_reglas))
     app.add_handler(CommandHandler("rules", cmd_reglas))
-    app.add_handler(CommandHandler("fantasmas", cmd_fantasmas))
-    app.add_handler(CommandHandler("sinfoto", cmd_fantasmas))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, bienvenida))
+    app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, despedida))
+    app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("ranking", cmd_ranking))
-    app.add_handler(CommandHandler("salseo", cmd_ranking))
-    app.add_handler(CommandHandler("resumen", cmd_resumen))
-    app.add_handler(CommandHandler("roast", cmd_roast))
-    app.add_handler(CommandHandler("poligrafo", cmd_poligrafo))
-    app.add_handler(CommandHandler("oraculo", cmd_oraculo))
-    app.add_handler(CommandHandler("ruleta", cmd_ruleta))
-    app.add_handler(CommandHandler("broma", cmd_broma))
-    app.add_handler(CommandHandler("juego", cmd_juego))
-    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_nuevo_miembro))
-    app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, on_salida_miembro))
-    app.add_handler(MessageHandler(filters.PHOTO, procesar_foto))
+    app.add_handler(CommandHandler("ranquing", cmd_ranking))
+    app.add_handler(CommandHandler("comandos", cmd_comandos))
+    app.add_handler(CommandHandler("reglas", cmd_reglas))
+    app.add_handler(CommandHandler("hoguera", cmd_hoguera))
+    app.add_handler(CommandHandler("imagenes", cmd_imagenes))
+    app.add_handler(CommandHandler("pareja", cmd_pareja))
+    app.add_handler(CommandHandler("parejas", cmd_pareja))
+    app.add_handler(CommandHandler("tentacion", cmd_tentacion))
+    app.add_handler(CommandHandler("tentaciones", cmd_tentacion))
+    app.add_handler(CommandHandler("pruebas", cmd_pruebas))
+    app.add_handler(CommandHandler("pruebaprincipal", cmd_pruebaprincipal))
+    app.add_handler(CommandHandler("finpruebaprincipal", cmd_finpruebaprincipal))
+    app.add_handler(CommandHandler("cita", cmd_cita))
+    app.add_handler(CommandHandler("fincita", cmd_fincita))
+    app.add_handler(CommandHandler("salaprivada", cmd_salaprivada))
+    app.add_handler(CommandHandler("crearpareja", cmd_crearpareja))
+    app.add_handler(CommandHandler("creartentacion", cmd_creartentacion))
+    app.add_handler(CommandHandler("addadmin", cmd_addadmin))
     app.add_handler(CallbackQueryHandler(manejar_botones))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, procesar_mensaje))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, escuchar_mensajes))
 
     app.run_polling()
 
